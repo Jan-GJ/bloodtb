@@ -1,13 +1,23 @@
 # Tests the tray program without touching Explorer. It builds a copy whose window classes are
 # renamed, so that XAML Diagnostics is aimed at a window of this script instead of the taskbar.
-param([Parameter(Mandatory)][string]$Blood, [Parameter(Mandatory)][string]$Clang, [ValidateSet('all', 'tray', 'attach')][string]$Part = 'all')
+# Instead of anti-cheats, that copy watches "Windows Connect Now" (wcncsvc), a service that is
+# normally stopped and that any user may start and stop. Part "pause" does that.
+param([Parameter(Mandatory)][string]$Blood, [Parameter(Mandatory)][string]$Clang, [ValidateSet('all', 'tray', 'attach', 'pause')][string]$Part = 'all')
 $ErrorActionPreference = 'Stop'
 $prefix = "BloodTBTest$PID"  # its own class names, so parts can run side by side
 $dir = Join-Path ([IO.Path]::GetTempPath()) "bloodtb-test-$PID"
 [void](New-Item -ItemType Directory $dir)
 Copy-Item "$PSScriptRoot\*.blood", "$PSScriptRoot\build.ps1" $dir
 $src = Get-Content "$dir\main.blood" -Raw
-foreach ($r in @('"BloodTB.App"', "`"$prefix.App`""), @('"BloodTB.Tap"', "`"$prefix.Tap`""), @('"Shell_TrayWnd"', "`"$prefix.Target`""), @('"VisualDiagConnection"', '"VisualDiagConnection9"'), @('CRASH_MS: i64 = 30000', 'CRASH_MS: i64 = 900')) {
+$names = @{
+    '"BloodTB.App"' = "`"$prefix.App`""; '"BloodTB.Leave"' = "`"$prefix.Leave`""; '"BloodTB.Gone"' = "`"$prefix.Gone`""
+    '"Shell_TrayWnd"' = "`"$prefix.Tray`""; '"bloodtb_tap.dll"' = "`"$prefix.dll`""; 'CRASH_MS: i64 = 30000' = 'CRASH_MS: i64 = 2500'
+    '"BEService"' = '"wcncsvc"'; '"EasyAntiCheat"' = '"BloodTB test 1"'; '"EasyAntiCheat_EOS"' = '"BloodTB test 2"'; '"EAAntiCheatService"' = '"BloodTB test 3"'
+    '"FACEITService"' = '"BloodTB test 4"'; '"vgc"' = '"BloodTB test 5"'; '"AntiCheatExpert Service"' = '"BloodTB test 6"'
+}
+# Only the attach part needs an endpoint that doesn't exist.
+if ($Part -ne 'pause') { $names['"VisualDiagConnection"'] = '"VisualDiagConnection9"' }
+foreach ($r in $names.GetEnumerator() | ForEach-Object { , @($_.Key, $_.Value) }) {
     if (-not $src.Contains($r[0])) { throw "main.blood has no $($r[0]) to rename" }
     $src = $src.Replace($r[0], $r[1])
 }
@@ -38,7 +48,7 @@ function Start-App { $p = Start-Process $Exe -PassThru; [void]$p.Handle; $h = Wa
 
 $procs = @()
 try {
-    if ($Part -ne 'attach') {
+    if ($Part -in 'all', 'tray') {
     $p, $h = Start-App; $procs += $p
     Check 'app window exists, hidden' ($h -and -not [T.U]::IsWindowVisible($h)) "hwnd=$h"
     Check 'tray icon present' ([bool](Wait-For { Test-Icon $h }))
@@ -52,11 +62,6 @@ try {
     Check 'still one instance' ($c.WaitForExit(3000) -and $c.ExitCode -eq 0)
     [void][T.U]::PostMessageW($h, 0x10, 0, 0)
     Check 'WM_CLOSE: exit 0' ($p.WaitForExit(5000) -and $p.ExitCode -eq 0) "exit=$($p.ExitCode)"
-    $p2, $h2 = Start-App; $procs += $p2
-    [void][T.U]::PostMessageW($h2, [T.U]::RegisterWindowMessageW('TaskbarCreated'), 0, 0)
-    $box = Wait-For { Find-Own $p2 '#32770' }
-    if ($box) { [void][T.U]::PostMessageW($box, 0x10, 0, 0) }
-    Check 'Explorer restarting at once: says so, exit 1' ($box -and $p2.WaitForExit(5000) -and $p2.ExitCode -eq 1) "exit=$($p2.ExitCode)"
     Check 'window and icon gone' ([T.U]::FindWindowW("$prefix.App", $any) -eq 0 -and -not (Test-Icon $h))
 
     foreach ($click in @{ n = 'right'; m = 0x205 }, @{ n = 'left'; m = 0x202 }) {
@@ -71,7 +76,7 @@ try {
     }
 
     }
-    if ($Part -ne 'tray') {
+    if ($Part -in 'all', 'attach') {
     # A real InitializeXamlDiagnosticsEx call, aimed at a process of ours that has no XAML.
     Set-Content "$dir\target.ps1" @"
 Add-Type -TypeDefinition @'
@@ -93,10 +98,10 @@ public static class W {
     }
 }
 '@
-[W]::Run('$prefix.Target')
+[W]::Run('$prefix.Tray')
 "@
     $t = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "`"$dir\target.ps1`"" -WindowStyle Hidden -PassThru; $procs += $t
-    if (-not (Wait-For { [T.U]::FindWindowW("$prefix.Target", $any) -ne 0 } 20000)) { throw 'no test target window' }
+    if (-not (Wait-For { [T.U]::FindWindowW("$prefix.Tray", $any) -ne 0 } 20000)) { throw 'no test target window' }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $p, $h = Start-App; $procs += $p
     Check 'responsive while retrying' ([T.U]::SendMessageW($h, 0, 0, 0) -eq 0 -and -not $p.HasExited)
@@ -107,8 +112,49 @@ public static class W {
     if ($box) { [void][T.U]::PostMessageW($box, 0x10, 0, 0) }
     Check 'then exit 1' ($p.WaitForExit(5000) -and $p.ExitCode -eq 1) "exit=$($p.ExitCode)"
     }
+    if ($Part -eq 'pause') {
+    # The real thing with a stand-in for Explorer: tap\test\host.cpp, which has two XAML taskbars.
+    if ((Get-Service wcncsvc).Status -ne 'Stopped') { throw 'the service wcncsvc is in use, so this part cannot run' }
+    & "$PSScriptRoot\..\tap\test.ps1" -Blood $Blood -Clang $Clang -Prefix $prefix -Keep $dir
+    function Start-HostApp { $script:procs += ($x = Start-Process "$dir\host.exe" -ArgumentList $prefix, "`"$dir\$prefix.dll`"", 0 -PassThru); [void](Wait-For { [T.U]::FindWindowW("$prefix.Tray", $any) -ne 0 } 10000); Start-Sleep -Milliseconds 700; $x }
+    function Test-Loaded { $taskbars.Refresh(); [bool]($taskbars.Modules.ModuleName -eq "$prefix.dll") }
+    function Get-State { [int][T.U]::SendMessageW([T.U]::FindWindowW("$prefix.Tray", $any), 0x8064, 0, 0) }
+    $clear = { (Get-State) -eq 1 -and (Test-Loaded) }; $normal = { (Get-State) -eq 2 -and -not (Test-Loaded) }
+    function Measure-Wait($f) { $c = [Diagnostics.Stopwatch]::StartNew(); $ok = Wait-For $f 10000; [bool]$ok; "$($c.ElapsedMilliseconds)ms" }
+    $taskbars = Start-HostApp
+    $p, $h = Start-App; $procs += $p
+    $ok, $ms = Measure-Wait $clear; Check 'both taskbars clear, DLL loaded' $ok $ms
+    foreach ($n in 1..3) {
+        Start-Service wcncsvc; $ok, $ms = Measure-Wait $normal; Check "$n. service starts: taskbars normal, DLL unloaded" $ok $ms
+        Stop-Service wcncsvc; $ok, $ms = Measure-Wait $clear; Check "$n. service stops: clear again" $ok $ms
+    }
+    [void][T.U]::SendMessageW($h, [T.U]::RegisterWindowMessageW('TaskbarCreated'), 0, 0)
+    Start-Sleep 1; Check 'TaskbarCreated from the same process changes nothing' ((& $clear) -and -not $p.HasExited)
+    [void][T.U]::PostMessageW($h, 0x10, 0, 0)
+    $ok, $ms = Measure-Wait $normal; Check 'Quit: taskbars normal, DLL unloaded' ($ok -and $p.WaitForExit(5000) -and $p.ExitCode -eq 0) $ms
+    Start-Service wcncsvc
+    $p, $h = Start-App; $procs += $p
+    Start-Sleep 2; Check 'started while the service runs: does nothing' (& $normal)
+    Stop-Service wcncsvc; $ok, $ms = Measure-Wait $clear; Check 'and attaches when it stops' $ok $ms
+    $p.Kill(); $p.WaitForExit()
+    $p, $h = Start-App; $procs += $p  # the DLL of the killed one is still on its way out
+    Start-Sleep 2; $ok, $ms = Measure-Wait $clear; Check 'killed and started again at once: clear' $ok
+    $p.Kill(); $p.WaitForExit(); $ok, $ms = Measure-Wait $normal; Check 'killed: taskbars normal, DLL unloaded' $ok $ms
+    Check 'the host survived all of it' (-not $taskbars.HasExited)
+
+    $p, $h = Start-App; $procs += $p; $ok, $ms = Measure-Wait $clear
+    Start-Sleep 3; $taskbars.Kill(); $taskbars.WaitForExit(); $taskbars = Start-HostApp
+    [void][T.U]::PostMessageW($h, [T.U]::RegisterWindowMessageW('TaskbarCreated'), 0, 0)
+    $ok, $ms = Measure-Wait $clear; Check 'Explorer restarts later: attaches again' ($ok -and -not $p.HasExited) $ms
+    $taskbars.Kill(); $taskbars.WaitForExit(); $taskbars = Start-HostApp
+    [void][T.U]::PostMessageW($h, [T.U]::RegisterWindowMessageW('TaskbarCreated'), 0, 0)
+    $box = Wait-For { Find-Own $p '#32770' }
+    if ($box) { [void][T.U]::PostMessageW($box, 0x10, 0, 0) }
+    Check 'Explorer restarts at once: says so, exit 1' ($box -and $p.WaitForExit(5000) -and $p.ExitCode -eq 1) "exit=$($p.ExitCode)"
+    }
 }
 finally {
+    if ($Part -eq 'pause') { Stop-Service wcncsvc -ErrorAction SilentlyContinue }
     foreach ($x in $procs) { if (-not $x.HasExited) { $x.Kill(); $x.WaitForExit() } }
     Remove-Item $dir -Recurse -Force
 }

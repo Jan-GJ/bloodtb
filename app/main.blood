@@ -2,29 +2,50 @@
 namespace bloodtb;
 
 priv const APP_CLASS: str = "BloodTB.App"
-priv const TAP_CLASS: str = "BloodTB.Tap"
+/// Set while the DLL should be out of Explorer. It also goes when this process ends.
+priv const LEAVE_EVENT: str = "BloodTB.Leave"
+/// Set while the DLL is out of Explorer.
+priv const GONE_EVENT: str = "BloodTB.Gone"
 priv const TASKBAR_CLASS: str = "Shell_TrayWnd"
 priv const ENDPOINT: str = "VisualDiagConnection"
 priv const TAP_DLL: str = "bloodtb_tap.dll"
 
+/// Services of anti-cheats that run while a protected game does. While one of them runs, the taskbar
+/// is Windows' own and our DLL is not in Explorer. The README says where the names come from.
+priv const ANTI_CHEATS: [str; 7] = [
+    "BEService",
+    "EasyAntiCheat",
+    "EasyAntiCheat_EOS",
+    "EAAntiCheatService",
+    "FACEITService",
+    "vgc",
+    "AntiCheatExpert Service",
+]
+priv const SERVICES: i32 = 7
+
 /// The tray icon's callback message.
 priv const MSG_TRAY: u32 = WM_APP + 1
-/// Asks a loaded `bloodtb_tap.dll` to attach to this process again.
-priv const MSG_TAP_ATTACH: u32 = WM_APP + 1
-priv const HWND_MESSAGE: i64 = -3
+/// A watched service changed. `wparam` 1: services were added or removed.
+priv const MSG_SERVICE: u32 = WM_APP + 2
 
 priv const TIMER_RETRY: u64 = 1
 priv const RETRY_MS: u32 = 500
 priv const MAX_TRIES: i64 = 20
-/// Explorer restarting this soon after we attached may be our fault, so we stop instead of looping.
+/// Explorer restarting this soon after our DLL came or went may be our fault, so we stop instead of looping.
 priv const CRASH_MS: i64 = 30000
 
-// The program's state: three slots in the window's own extra bytes.
+// The program's state: slots in the window's own extra bytes.
 priv const SLOT_TASKBAR_CREATED: i32 = 0
 priv const SLOT_TRY: i32 = 8
 priv const SLOT_EXIT_CODE: i32 = 16
-priv const SLOT_STARTED: i32 = 24
-priv const SLOT_BYTES: i32 = 32
+priv const SLOT_CHANGED: i32 = 24      // tick count of the last time our DLL was let in or sent out
+priv const SLOT_EXPLORER: i32 = 32     // id of the process we last put our DLL in, or 0
+priv const SLOT_LEAVE: i32 = 40        // the two events
+priv const SLOT_GONE: i32 = 48
+priv const SLOT_SERVICES: i32 = 56     // the service control manager
+priv const SLOT_BUSY: i32 = 64         // 1 + the index of the anti-cheat that runs, or 0
+priv const SLOT_WATCHES: i32 = 72      // one subscription for each of ANTI_CHEATS
+priv const SLOT_BYTES: i32 = 128
 
 /// {7B1F0C52-3D6E-4E0B-9A57-2C8D1E64B0F1}
 priv const TAP_CLSID: Guid = Guid { a: 0x7B1F0C52, b: 0x3D6E, c: 0x4E0B, d: [0x9A, 0x57, 0x2C, 0x8D, 0x1E, 0x64, 0xB0, 0xF1] }
@@ -49,7 +70,13 @@ pub fn main() -> u8 {
         if hwnd == 0 { return 1 }
         let created = Win.register_window_message(wide("TaskbarCreated"))
         let _ = Win.set_window_long(hwnd, SLOT_TASKBAR_CREATED, created.to_i64())
-        provide { std.Unsafe } { provide { Indirect } { start(hwnd) } }
+        // Manual reset. "Gone" already exists if the DLL of an earlier run is still on its way out.
+        let _ = Win.set_window_long(hwnd, SLOT_LEAVE, Win.create_event(0, 1, 0, wide(LEAVE_EVENT)).to_i64())
+        let _ = Win.set_window_long(hwnd, SLOT_GONE, Win.create_event(0, 1, 1, wide(GONE_EVENT)).to_i64())
+        provide { std.Unsafe } { provide { Indirect } {
+            watch_all(hwnd)
+            start(hwnd)
+        } }
         let msg = Msg {}
         while Win.get_message(mut msg, 0, 0, 0) > 0 {
             let _ = Win.dispatch_message(msg)
@@ -69,6 +96,13 @@ pub fn wnd_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
             provide { std.Unsafe } { provide { Indirect } { attach(hwnd) } }
             return 0
         }
+        if msg == MSG_SERVICE {
+            provide { std.Unsafe } { provide { Indirect } {
+                if wp == 1 { watch_services(hwnd) }
+                if check_services(hwnd) { attach(hwnd) }
+            } }
+            return 0
+        }
         if msg == WM_DESTROY {
             let _ = Win.notify_icon(NIM_DELETE, icon_data(hwnd))
             Win.post_quit_message(Win.get_window_long(hwnd, SLOT_EXIT_CODE).to_i32())
@@ -76,11 +110,16 @@ pub fn wnd_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
         }
         // Explorer restarted. The slot is still 0 for the messages `CreateWindowExW` sends.
         if msg != WM_NULL && msg.to_i64() == Win.get_window_long(hwnd, SLOT_TASKBAR_CREATED) {
-            // The same message comes on a DPI change, when the DLL is still there.
-            let age = Win.tick_count() - Win.get_window_long(hwnd, SLOT_STARTED)
-            if age < CRASH_MS && Win.find_window_ex(HWND_MESSAGE, 0, wide(TAP_CLASS), 0) == 0 {
-                give_up(hwnd, "Explorer restarted within 30 seconds, so BloodTB stopped.")
-                return 0
+            // The same message comes on a DPI change, from the same process.
+            let old = Win.get_window_long(hwnd, SLOT_EXPLORER)
+            if old != 0 && old != taskbar_process() {
+                // The DLL went with it.
+                let _ = Win.set_window_long(hwnd, SLOT_EXPLORER, 0)
+                let _ = Win.set_event(Win.get_window_long(hwnd, SLOT_GONE).to_u64())
+                if Win.tick_count() - Win.get_window_long(hwnd, SLOT_CHANGED) < CRASH_MS {
+                    give_up(hwnd, "Explorer restarted within 30 seconds, so BloodTB stopped.")
+                    return 0
+                }
             }
             provide { std.Unsafe } { provide { Indirect } { start(hwnd) } }
             return 0
@@ -92,21 +131,101 @@ pub fn wnd_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
 
 /// Adds the icon to the current taskbar and attaches to it from the first try.
 priv fn start(hwnd: u64) needs { Win, Indirect } {
+    show_icon(hwnd, NIM_ADD)
+    let _ = check_services(hwnd)
+    let _ = Win.set_window_long(hwnd, SLOT_TRY, 1)
+    attach(hwnd)
+}
+
+priv fn show_icon(hwnd: u64, op: u32) needs { Win } {
     let data = icon_data(hwnd)
     data.flags = NIF_MESSAGE_ICON_TIP
     data.callback = MSG_TRAY
     data.icon = Win.load_icon(0, IDI_APPLICATION)
-    let tip = wide("BloodTB")
+    let busy = Win.get_window_long(hwnd, SLOT_BUSY)
+    let tip = wide(if busy == 0 { "BloodTB" } else { "BloodTB: off while ${ANTI_CHEATS[(busy - 1).to_u64()]} runs" })
     for i in 0..tip.len() { data.tip[i] = tip[i] }
-    let _ = Win.notify_icon(NIM_ADD, data)
-    let _ = Win.set_window_long(hwnd, SLOT_TRY, 1)
-    let _ = Win.set_window_long(hwnd, SLOT_STARTED, Win.tick_count())
-    attach(hwnd)
+    let _ = Win.notify_icon(op, data)
 }
 
 priv fn icon_data(hwnd: u64) -> NotifyIconData {
     NotifyIconData { cb_size: std.mem.size_of<NotifyIconData>().to_u32(), hwnd }
 }
+
+// ── Anti-cheats ─────────────────────────────────────────────────────────────────────────────
+//
+// The service control manager tells us about changes, so nothing here polls. Subscriptions outlive
+// the service's handle, and we close that at once: an open one would get in the way of an
+// anti-cheat that removes its service.
+
+priv fn watch_all(hwnd: u64) needs { Win, Indirect } {
+    let manager = Win.open_sc_manager(0, 0, SC_MANAGER_CONNECT_ENUMERATE)
+    let _ = Win.set_window_long(hwnd, SLOT_SERVICES, manager.to_i64())
+    let _ = subscribe(hwnd, manager, SC_EVENT_DATABASE_CHANGE)
+    watch_services(hwnd)
+}
+
+/// Subscribes to every one of ANTI_CHEATS that is installed.
+priv fn watch_services(hwnd: u64) needs { Win, Indirect } {
+    let stop = Win.proc_address(Win.load_library(wide("sechost.dll"), 0, LOAD_LIBRARY_SEARCH_SYSTEM32), c"UnsubscribeServiceChangeNotifications")
+    for i in 0..SERVICES {
+        let slot = SLOT_WATCHES + i * 8
+        let old = Win.get_window_long(hwnd, slot).to_u64()
+        if old != 0 && stop != 0 { Indirect.unsubscribe(stop, old) }
+        let service = open_service(hwnd, i)
+        let _ = Win.set_window_long(hwnd, slot, subscribe(hwnd, service, SC_EVENT_STATUS_CHANGE).to_i64())
+        if service != 0 { let _ = Win.close_service(service) }
+    }
+}
+
+priv fn open_service(hwnd: u64, i: i32) -> u64 needs { Win } {
+    Win.open_service(Win.get_window_long(hwnd, SLOT_SERVICES).to_u64(), wide(ANTI_CHEATS[i.to_u64()]), SERVICE_QUERY_STATUS)
+}
+
+/// A subscription that sends us MSG_SERVICE, or 0.
+priv fn subscribe(hwnd: u64, handle: u64, event: u32) -> u64 needs { Win, Indirect } {
+    let fp = Win.proc_address(Win.load_library(wide("sechost.dll"), 0, LOAD_LIBRARY_SEARCH_SYSTEM32), c"SubscribeServiceChangeNotifications")
+    let watch: u64 = 0
+    if handle == 0 || fp == 0 || Indirect.subscribe(fp, handle, event, Win.service_changed(), hwnd, mut watch) != 0 { return 0 }
+    watch
+}
+
+/// Runs on a pool thread. `what` is 0 if the list of services changed.
+@c_fn("bloodtb_service_changed")
+pub fn service_changed(what: u32, hwnd: u64) {
+    provide { Win } { let _ = Win.post_message(hwnd, MSG_SERVICE, if what == 0 { 1 } else { 0 }, 0) }
+}
+
+/// Whether anti-cheat `i` runs, is starting or is stopping. Also if we can't tell or wouldn't hear
+/// of it: then it's better to stay out.
+priv fn is_running(hwnd: u64, i: i32) -> bool needs { Win } {
+    let service = open_service(hwnd, i)
+    if service == 0 { return Win.last_error() != ERROR_SERVICE_DOES_NOT_EXIST }
+    let status = ServiceStatus {}
+    let known = Win.query_service(service, mut status) != 0
+    let _ = Win.close_service(service)
+    !known || status.state != SERVICE_STOPPED || Win.get_window_long(hwnd, SLOT_WATCHES + i * 8) == 0
+}
+
+/// Has the DLL leave Explorer if an anti-cheat runs. True if the last one has just stopped.
+priv fn check_services(hwnd: u64) -> bool needs { Win } {
+    let busy: i64 = 0
+    for i in 0..SERVICES {
+        if busy == 0 && is_running(hwnd, i) { busy = i.to_i64() + 1 }
+    }
+    let old = Win.get_window_long(hwnd, SLOT_BUSY)
+    if busy == old { return false }
+    let _ = Win.set_window_long(hwnd, SLOT_BUSY, busy)
+    if busy != 0 {
+        let _ = Win.set_event(Win.get_window_long(hwnd, SLOT_LEAVE).to_u64())
+        let _ = Win.set_window_long(hwnd, SLOT_CHANGED, Win.tick_count())
+        let _ = Win.set_window_long(hwnd, SLOT_TRY, 1)
+    }
+    show_icon(hwnd, NIM_MODIFY)
+    busy == 0
+}
+
+// ── The menu ────────────────────────────────────────────────────────────────────────────────
 
 priv fn show_menu(hwnd: u64) needs { Win } {
     let menu = Win.create_popup_menu()
@@ -121,20 +240,35 @@ priv fn show_menu(hwnd: u64) needs { Win } {
     if picked == 1 { let _ = Win.destroy_window(hwnd) }
 }
 
+// ── Attaching ───────────────────────────────────────────────────────────────────────────────
+
 /// One try at getting the taskbar's process to run the TAP DLL; a failed one starts the retry timer.
 priv fn attach(hwnd: u64) needs { Win, Indirect } {
     let _ = Win.kill_timer(hwnd, TIMER_RETRY)
     // With no taskbar yet, "TaskbarCreated" brings us back here.
-    let taskbar = Win.find_window(wide(TASKBAR_CLASS), 0)
-    if taskbar == 0 { return }
-    let tap = Win.find_window_ex(HWND_MESSAGE, 0, wide(TAP_CLASS), 0)
-    if tap != 0 {
-        let _ = Win.post_message(tap, MSG_TAP_ATTACH, 0, 0)
+    let pid = taskbar_process()
+    if pid == 0 || Win.get_window_long(hwnd, SLOT_BUSY) != 0 { return }
+    let leave = Win.get_window_long(hwnd, SLOT_LEAVE).to_u64()
+    let gone = Win.get_window_long(hwnd, SLOT_GONE).to_u64()
+    if Win.wait(gone, 0) != 0 {
+        if Win.wait(leave, 0) != 0 && pid == Win.get_window_long(hwnd, SLOT_EXPLORER) { return }
+        // The DLL is still leaving. It can take a while, for example until a menu closes.
+        let _ = Win.set_timer(hwnd, TIMER_RETRY, RETRY_MS, 0)
         return
     }
+    // The news may still be in our queue.
+    let _ = check_services(hwnd)
+    if Win.get_window_long(hwnd, SLOT_BUSY) != 0 { return }
+    let _ = Win.reset_event(leave)
+    let _ = Win.reset_event(gone)
     let try_no = Win.get_window_long(hwnd, SLOT_TRY)
-    let hr = inject(taskbar, try_no)
-    if hr >= 0 { return }
+    let hr = inject(pid.to_u32(), try_no)
+    if hr >= 0 {
+        let _ = Win.set_window_long(hwnd, SLOT_EXPLORER, pid)
+        let _ = Win.set_window_long(hwnd, SLOT_CHANGED, Win.tick_count())
+        return
+    }
+    let _ = Win.set_event(gone)
     if try_no < MAX_TRIES {
         let _ = Win.set_window_long(hwnd, SLOT_TRY, try_no + 1)
         let _ = Win.set_timer(hwnd, TIMER_RETRY, RETRY_MS, 0)
@@ -150,10 +284,15 @@ priv fn give_up(hwnd: u64, why: str) needs { Win } {
     let _ = Win.destroy_window(hwnd)
 }
 
-/// Has the process that owns `taskbar` load the TAP DLL through XAML Diagnostics.
-priv fn inject(taskbar: u64, try_no: i64) -> i32 needs { Win, Indirect } {
+/// Id of the process that owns the taskbar, or 0.
+priv fn taskbar_process() -> i64 needs { Win } {
     let pid: u32 = 0
-    let _ = Win.window_pid(taskbar, mut pid)
+    let _ = Win.window_pid(Win.find_window(wide(TASKBAR_CLASS), 0), mut pid)
+    pid.to_i64()
+}
+
+/// Has process `pid` load the TAP DLL through XAML Diagnostics.
+priv fn inject(pid: u32, try_no: i64) -> i32 needs { Win, Indirect } {
     let xaml = Win.load_library(wide("Windows.UI.Xaml.dll"), 0, LOAD_LIBRARY_SEARCH_SYSTEM32)
     if xaml == 0 { return ERROR_PROC_NOT_FOUND }
     let fp = Win.proc_address(xaml, c"InitializeXamlDiagnosticsEx")
