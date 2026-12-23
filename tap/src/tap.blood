@@ -1,0 +1,544 @@
+/// XAML Diagnostics "TAP" that makes the Windows 11 taskbar transparent.
+///
+/// explorer.exe loads this DLL and calls `DllGetClassObject`. XAML then hands us its diagnostics
+/// object (`SetSite`) and reports every element it adds or removes (`OnVisualTreeChange`). We keep
+/// the taskbar's `BackgroundFill` and `BackgroundStroke` rectangles and swap their brush for a
+/// transparent one while the BloodTB process is alive.
+///
+/// All state is one zeroed heap block that lives as long as Explorer (XAML pins the DLL anyway):
+/// three COM interfaces, their vtables, the tracked rectangles and a few wide strings.
+namespace bloodtb_tap;
+
+// ── Layout of the block ─────────────────────────────────────────────────────────────────────
+
+const O_SITE: u64 = 8        // interface pointers: +0 IClassFactory, +8 IObjectWithSite,
+const O_CALLBACK: u64 = 16   // +16 IVisualTreeServiceCallback2
+const O_DIAG: u64 = 24
+const O_HWND: u64 = 32
+const O_WAIT: u64 = 40
+const O_PROC: u64 = 48
+const O_BRUSH: u64 = 56
+const O_TREE: u64 = 64
+const O_VTABLES: u64 = 128   // three tables of five slots
+const O_RECTS: u64 = 256     // RECTS entries: element handle, frame handle, IShape, original fill
+const RECTS: u64 = 24
+const O_TAP_CLASS: u64 = 1024
+const O_APP_CLASS: u64 = 1056
+const O_TRAY: u64 = 1088
+const O_TRAY2: u64 = 1120
+const O_BRUSH_NAME: u64 = 1184
+const O_TREE_NAME: u64 = 1280
+const BLOCK: u64 = 2048
+
+const MSG_ATTACH: u32 = 0x8001   // the app started
+const MSG_DIED: u32 = 0x8002     // the app's process ended
+const S_OK: i32 = 0
+const E_NOINTERFACE: i32 = -2147467262
+const E_FAIL: i32 = -2147467259
+const CLASS_E_CLASSNOTAVAILABLE: i32 = -2147221231
+
+// ── GUIDs as two little-endian words ────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct Guid { lo: u64, hi: u64 }
+
+const CLSID_TAP: Guid = Guid { lo: 0x4E0B3D6E7B1F0C52, hi: 0xF1B0641E8D2C579A }
+const IID_UNKNOWN: Guid = Guid { lo: 0, hi: 0x46000000000000C0 }
+const IID_CLASS_FACTORY: Guid = Guid { lo: 1, hi: 0x46000000000000C0 }
+const IID_OBJECT_WITH_SITE: Guid = Guid { lo: 0x11CF2BA9FC4801A3, hi: 0x52733D00AA0029A2 }
+const IID_CALLBACK: Guid = Guid { lo: 0x4FEC80E4AA7A8931, hi: 0x6E96B4873F553B8F }
+const IID_CALLBACK2: Guid = Guid { lo: 0x4397AE77BAD9EB88, hi: 0xEA190ADBA25F48B9 }
+const IID_TREE_SERVICE3: Guid = Guid { lo: 0x4BE885A00E79C6E0, hi: 0xBD19FDF15C651AB4 }
+const IID_DIAGNOSTICS: Guid = Guid { lo: 0x41163F4318C9E2B6, hi: 0xD270775D93FF2B9F }
+const IID_SHAPE: Guid = Guid { lo: 0x454D9AA0786F2B75, hi: 0x32C8376E46A206AE }
+const IID_SOLID_BRUSH: Guid = Guid { lo: 0x48DF66F39D850850, hi: 0xAF70E0D54B828F9A }
+const IID_BRUSH: Guid = Guid { lo: 0x422C1E068806A321, hi: 0x21E059656901CCA1 }
+const IID_TREE_HELPER: Guid = Guid { lo: 0x4B1DD25DE75758C4, hi: 0xAA2BF1176F591F97 }
+const IID_DEP_OBJECT: Guid = Guid { lo: 0x4912F60E5C526665, hi: 0x9D080F68E05F59AF }
+const IID_ELEMENT: Guid = Guid { lo: 0x4B7C4A99A391D09B, hi: 0xBF6F1FD0A56F8D9D }
+
+@derive(Copy)
+@repr(C)
+pub struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
+
+@repr(C)
+pub struct WndClass {
+    style: u32, wnd_proc: u64, cls_extra: i32, wnd_extra: i32, instance: u64,
+    icon: u64, cursor: u64, background: u64, menu_name: u64, class_name: u64,
+}
+
+// ── Windows. Pointers and handles are plain words: Win64 passes both the same way ───────────
+
+shareable extern service Win {
+    fn heap() -> u64 = "GetProcessHeap";
+    fn heap_alloc(heap: u64, flags: u32, size: u64) -> u64 = "HeapAlloc";
+    fn create_thread(attrs: u64, stack: u64, start: u64, param: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+    fn close_handle(h: u64) -> i32 = "CloseHandle";
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn register_wait(mut wait: u64, h: u64, callback: u64, ctx: u64, ms: u32, flags: u32) -> i32 = "RegisterWaitForSingleObject";
+    fn unregister_wait(wait: u64) -> i32 = "UnregisterWait";
+    fn module_handle(name: u64) -> u64 = "GetModuleHandleW";
+
+    fn free_bstr(s: u64) = "SysFreeString";
+    fn hstring_new(s: u64, len: u32, mut out: u64) -> i32 = "WindowsCreateString";
+    fn hstring_free(s: u64) -> i32 = "WindowsDeleteString";
+    fn hstring_buf(s: u64, mut len: u32) -> u64 = "WindowsGetStringRawBuffer";
+    fn ro_activate(class_id: u64, mut out: u64) -> i32 = "RoActivateInstance";
+    fn ro_factory(class_id: u64, iid: Guid, mut out: u64) -> i32 = "RoGetActivationFactory";
+
+    fn register_class(wc: WndClass) -> u16 = "RegisterClassW";
+    fn create_window(ex: u32, cls: u64, title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExW";
+    fn def_window_proc(h: u64, msg: u32, w: u64, l: u64) -> u64 = "DefWindowProcW";
+    fn set_window_long(h: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW";
+    fn get_window_long(h: u64, index: i32) -> u64 = "GetWindowLongPtrW";
+    fn find_window(cls: u64, title: u64) -> u64 = "FindWindowW";
+    fn find_window_ex(parent: u64, after: u64, cls: u64, title: u64) -> u64 = "FindWindowExW";
+    fn window_pid(h: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId";
+    fn post(h: u64, msg: u32, w: u64, l: u64) -> i32 = "PostMessageW";
+    fn set_timer(h: u64, id: u64, ms: u32, callback: u64) -> u64 = "SetTimer";
+    fn kill_timer(h: u64, id: u64) -> i32 = "KillTimer";
+    fn invalidate(h: u64, rect: u64, erase: i32) -> i32 = "InvalidateRect";
+    fn client_rect(h: u64, mut r: Rect) -> i32 = "GetClientRect";
+    fn get_dc(h: u64, clip: u64, flags: u32) -> u64 = "GetDCEx";
+    fn release_dc(h: u64, dc: u64) -> i32 = "ReleaseDC";
+    fn fill_rect(dc: u64, r: Rect, brush: u64) -> i32 = "FillRect";
+    fn stock_object(i: i32) -> u64 = "GetStockObject";
+    fn subclass(h: u64, proc: u64, id: u64, data: u64) -> i32 = "SetWindowSubclass";
+    fn unsubclass(h: u64, proc: u64, id: u64) -> i32 = "RemoveWindowSubclass";
+    fn def_subclass_proc(h: u64, msg: u32, w: u64, l: u64) -> u64 = "DefSubclassProc";
+}
+
+/// COM methods, called through the address read from the object's vtable.
+shareable extern service Com {
+    @indirect fn release(f: u64, this: u64) -> u32;
+    @indirect fn query(f: u64, this: u64, iid: Guid, mut out: u64) -> i32;
+    @indirect fn call_in(f: u64, this: u64, a: u64) -> i32;
+    @indirect fn call_color(f: u64, this: u64, argb: u32) -> i32;
+    @indirect fn call_out(f: u64, this: u64, mut out: u64) -> i32;
+    @indirect fn call_in_out(f: u64, this: u64, a: u64, mut out: u64) -> i32;
+}
+
+/// Link-time addresses of our own callbacks.
+shareable extern service Fns {
+    @c_symbol("bt_query") fn query() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("bt_ref") fn add_ref() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("bt_create") fn create() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>;
+    @c_symbol("bt_lock") fn lock() -> std.ffi.CFn<fn(u64, i32) -> i32>;
+    @c_symbol("bt_set_site") fn set_site() -> std.ffi.CFn<fn(u64, u64) -> i32>;
+    @c_symbol("bt_get_site") fn get_site() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("bt_changed") fn changed() -> std.ffi.CFn<fn(u64, u64, u64, i32) -> i32>;
+    @c_symbol("bt_state") fn state() -> std.ffi.CFn<fn(u64, u64, i32, u64) -> i32>;
+    @c_symbol("bt_advise") fn advise() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("bt_wndproc") fn wndproc() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>;
+    @c_symbol("bt_paint") fn paint() -> std.ffi.CFn<fn(u64, u32, u64, u64, u64, u64) -> u64>;
+    @c_symbol("bt_died") fn died() -> std.ffi.CFn<fn(u64, u8)>;
+}
+
+// ── Raw memory ──────────────────────────────────────────────────────────────────────────────
+
+fn get(addr: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(addr).read() }
+fn put(addr: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(addr).write(v) }
+fn guid_at(addr: u64) -> Guid needs { std.Unsafe } { std.ffi.Ptr.from_raw<Guid>(addr).read() }
+
+/// Writes ASCII `s` as wide characters. The block is zeroed, so it ends in NUL.
+fn put_wide(addr: u64, s: str) needs { std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<u16>(addr)
+    for i in 0..s.len() { p.write_at(i, s.byte(i).to_u16()) }
+}
+
+fn wide_is(addr: u64, len: u64, s: str) -> bool needs { std.Unsafe } {
+    if addr == 0 || len != s.len() { return false }
+    let p = std.ffi.Ptr.from_raw<u16>(addr)
+    for i in 0..len {
+        if p.read_at(i) != s.byte(i).to_u16() { return false }
+    }
+    true
+}
+
+/// A BSTR keeps its byte length in the four bytes before the text.
+fn bstr_is(s: u64, text: str) -> bool needs { std.Unsafe } {
+    s != 0 && wide_is(s, std.ffi.Ptr.from_raw<u32>(s - 4).read().to_u64() / 2, text)
+}
+
+// ── COM helpers. A null object or a failed call gives 0 ─────────────────────────────────────
+
+fn slot(obj: u64, i: u64) -> u64 needs { std.Unsafe } { get(get(obj) + i * 8) }
+
+fn release(obj: u64) needs { std.Unsafe, Com } {
+    if obj != 0 { let _ = Com.release(slot(obj, 2), obj) }
+}
+
+fn cast(obj: u64, iid: Guid) -> u64 needs { std.Unsafe, Com } {
+    if obj == 0 { return 0 }
+    let out: u64 = 0
+    if Com.query(slot(obj, 0), obj, iid, mut out) < 0 { 0 } else { out }
+}
+
+/// [[cast]] that also gives up the reference to `obj`.
+fn cast_move(obj: u64, iid: Guid) -> u64 needs { std.Unsafe, Com } {
+    let out = cast(obj, iid)
+    release(obj)
+    out
+}
+
+fn object_of(base: u64, handle: u64) -> u64 needs { std.Unsafe, Com } {
+    let diag = get(base + O_DIAG)
+    let out: u64 = 0
+    if Com.call_in_out(slot(diag, 6), diag, handle, mut out) < 0 { 0 } else { out }
+}
+
+// ── The taskbar's rectangles ────────────────────────────────────────────────────────────────
+
+fn tree_helper(base: u64) -> u64 needs { std.Unsafe, Win } {
+    if get(base + O_TREE) == 0 {
+        let name: u64 = 0
+        let out: u64 = 0
+        let _ = Win.hstring_new(base + O_TREE_NAME, 38, mut name)
+        if Win.ro_factory(name, IID_TREE_HELPER, mut out) >= 0 { put(base + O_TREE, out) }
+        let _ = Win.hstring_free(name)
+    }
+    get(base + O_TREE)
+}
+
+fn is_named(obj: u64, text: str) -> bool needs { std.Unsafe, Com, Win } {
+    let element = cast(obj, IID_ELEMENT)
+    if element == 0 { return false }
+    let name: u64 = 0
+    let _ = Com.call_out(slot(element, 33), element, mut name)
+    release(element)
+    let len: u32 = 0
+    let chars = Win.hstring_buf(name, mut len)
+    let same = wide_is(chars, len.to_u64(), text)
+    let _ = Win.hstring_free(name)
+    same
+}
+
+/// Diagnostics handle of the `TaskbarFrame` above the element `handle`, or 0.
+fn frame_above(base: u64, handle: u64) -> u64 needs { std.Unsafe, Com, Win } {
+    let tree = tree_helper(base)
+    if tree == 0 { return 0 }
+    let node = cast_move(object_of(base, handle), IID_DEP_OBJECT)
+    loop {
+        if node == 0 { return 0 }
+        let parent: u64 = 0
+        let _ = Com.call_in_out(slot(tree, 12), tree, node, mut parent)
+        release(node)
+        node = parent
+        if node != 0 && is_named(node, "TaskbarFrame") {
+            let diag = get(base + O_DIAG)
+            let found: u64 = 0
+            let _ = Com.call_in_out(slot(diag, 7), diag, node, mut found)
+            release(node)
+            return found
+        }
+    }
+}
+
+fn track(base: u64, handle: u64, parent: u64) needs { std.Unsafe, Com, Win, Fns } {
+    let frame = frame_above(base, parent)
+    if frame == 0 { return }
+    let shape = cast_move(object_of(base, handle), IID_SHAPE)
+    if shape == 0 { return }
+    for i in 0..RECTS {
+        let r = base + O_RECTS + i * 32
+        if get(r + 16) == 0 {
+            put(r, handle)
+            put(r + 8, frame)
+            put(r + 16, shape)
+            put(r + 24, 0)
+            open_window(base)
+            if get(base + O_PROC) != 0 { apply(base) }
+            return
+        }
+    }
+    release(shape)
+}
+
+fn untrack(base: u64, handle: u64) needs { std.Unsafe, Com } {
+    for i in 0..RECTS {
+        let r = base + O_RECTS + i * 32
+        if get(r + 16) != 0 && (get(r) == handle || get(r + 8) == handle) {
+            release(get(r + 24))
+            release(get(r + 16))
+            put(r + 16, 0)
+            put(r + 24, 0)
+        }
+    }
+}
+
+fn clear_brush(base: u64) -> u64 needs { std.Unsafe, Com, Win } {
+    if get(base + O_BRUSH) == 0 {
+        let name: u64 = 0
+        let made: u64 = 0
+        let _ = Win.hstring_new(base + O_BRUSH_NAME, 37, mut name)
+        let _ = Win.ro_activate(name, mut made)
+        let _ = Win.hstring_free(name)
+        let solid = cast_move(made, IID_SOLID_BRUSH)
+        if solid != 0 {
+            let _ = Com.call_color(slot(solid, 7), solid, 0)
+            put(base + O_BRUSH, cast_move(solid, IID_BRUSH))
+        }
+    }
+    get(base + O_BRUSH)
+}
+
+/// Clears every tracked rectangle. One whose own brush isn't set yet is tried again shortly.
+fn apply(base: u64) needs { std.Unsafe, Com, Win, Fns } {
+    let brush = clear_brush(base)
+    if brush == 0 { return }
+    let waiting = false
+    for i in 0..RECTS {
+        let r = base + O_RECTS + i * 32
+        let shape = get(r + 16)
+        if shape != 0 && get(r + 24) == 0 {
+            let fill: u64 = 0
+            let _ = Com.call_out(slot(shape, 6), shape, mut fill)
+            put(r + 24, fill)
+        }
+        if shape != 0 {
+            if get(r + 24) == 0 { waiting = true } else { let _ = Com.call_in(slot(shape, 7), shape, brush) }
+        }
+    }
+    if waiting { let _ = Win.set_timer(get(base + O_HWND), 1, 100, 0) }
+    paint_taskbars(base, true)
+}
+
+fn restore(base: u64) needs { std.Unsafe, Com, Win, Fns } {
+    for i in 0..RECTS {
+        let r = base + O_RECTS + i * 32
+        let shape = get(r + 16)
+        let fill = get(r + 24)
+        if shape != 0 && fill != 0 {
+            let _ = Com.call_in(slot(shape, 7), shape, fill)
+            release(fill)
+            put(r + 24, 0)
+        }
+    }
+    paint_taskbars(base, false)
+}
+
+/// Nothing covers the taskbar window once its XAML is clear, so it has to paint black, which
+/// the compositor shows as transparent. [[bt_paint]] does that on every taskbar.
+fn paint_taskbars(base: u64, on: bool) needs { Win, Fns } {
+    paint_taskbar(Win.find_window(base + O_TRAY, 0), on)
+    let h = Win.find_window_ex(0, 0, base + O_TRAY2, 0)
+    loop {
+        if h == 0 { break }
+        paint_taskbar(h, on)
+        h = Win.find_window_ex(0, h, base + O_TRAY2, 0)
+    }
+}
+
+fn paint_taskbar(h: u64, on: bool) needs { Win, Fns } {
+    if h == 0 { return }
+    let proc = Fns.paint().raw()
+    if on { let _ = Win.subclass(h, proc, 1, 0) } else { let _ = Win.unsubclass(h, proc, 1) }
+    let _ = Win.invalidate(h, 0, 1)
+}
+
+@c_fn("bt_paint")
+fn on_taskbar_message(h: u64, msg: u32, w: u64, l: u64, id: u64, data: u64) -> u64 {
+    provide { Win, Fns } {
+        if msg == 0x000F {
+            let r = Rect { left: 0, top: 0, right: 0, bottom: 0 }
+            let _ = Win.client_rect(h, mut r)
+            let dc = Win.get_dc(h, 0, 3)
+            if dc != 0 {
+                let _ = Win.fill_rect(dc, r, Win.stock_object(4))
+                let _ = Win.release_dc(h, dc)
+            }
+        }
+        if msg == 0x0082 { let _ = Win.unsubclass(h, Fns.paint().raw(), 1) }
+        Win.def_subclass_proc(h, msg, w, l)
+    }
+}
+
+// ── Following the app: a message window on the taskbar's own thread ─────────────────────────
+
+fn open_window(base: u64) needs { std.Unsafe, Com, Win, Fns } {
+    if get(base + O_HWND) != 0 { return }
+    let inst = Win.module_handle(0)
+    let _ = Win.register_class(WndClass {
+        style: 0, wnd_proc: Fns.wndproc().raw(), cls_extra: 0, wnd_extra: 0, instance: inst,
+        icon: 0, cursor: 0, background: 0, menu_name: 0, class_name: base + O_TAP_CLASS,
+    })
+    // Parent -3 is HWND_MESSAGE: a window that only receives messages.
+    let h = Win.create_window(0, base + O_TAP_CLASS, 0, 0, 0, 0, 0, 0, 0xFFFFFFFFFFFFFFFD, 0, inst, 0)
+    let _ = Win.set_window_long(h, -21, base)
+    put(base + O_HWND, h)
+    attach(base)
+}
+
+/// Finds the running app, watches its process, and clears the taskbar.
+fn attach(base: u64) needs { std.Unsafe, Com, Win, Fns } {
+    if get(base + O_PROC) != 0 { return }
+    let app = Win.find_window(base + O_APP_CLASS, 0)
+    if app == 0 { return }
+    let pid: u32 = 0
+    let _ = Win.window_pid(app, mut pid)
+    let process = Win.open_process(0x00100000, 0, pid)
+    if process == 0 { return }
+    let wait: u64 = 0
+    if Win.register_wait(mut wait, process, Fns.died().raw(), base, 0xFFFFFFFF, 8) == 0 {
+        let _ = Win.close_handle(process)
+        return
+    }
+    put(base + O_PROC, process)
+    put(base + O_WAIT, wait)
+    apply(base)
+}
+
+/// Runs on a pool thread, so it only passes the news on to the taskbar's thread.
+@c_fn("bt_died")
+fn on_app_died(base: u64, timed_out: u8) {
+    provide { std.Unsafe, Win } { let _ = Win.post(get(base + O_HWND), MSG_DIED, 0, 0) }
+}
+
+@c_fn("bt_wndproc")
+fn on_message(h: u64, msg: u32, w: u64, l: u64) -> u64 {
+    provide { std.Unsafe } { provide { Com, Win, Fns } {
+        let base = Win.get_window_long(h, -21)
+        if base == 0 { return Win.def_window_proc(h, msg, w, l) }
+        if msg == MSG_ATTACH {
+            attach(base)
+        } else if msg == MSG_DIED {
+            let _ = Win.unregister_wait(get(base + O_WAIT))
+            let _ = Win.close_handle(get(base + O_PROC))
+            put(base + O_PROC, 0)
+            restore(base)
+            attach(base) // a new app may have started in the meantime
+        } else if msg == 0x0113 {
+            let _ = Win.kill_timer(h, 1)
+            if get(base + O_PROC) != 0 { apply(base) }
+        } else {
+            return Win.def_window_proc(h, msg, w, l)
+        }
+        0
+    } }
+}
+
+// ── The COM objects ─────────────────────────────────────────────────────────────────────────
+
+/// Interface `k` sits at `base + 8k` and its vtable at `base + O_VTABLES + 40k`.
+fn base_of(this: u64) -> u64 needs { std.Unsafe } {
+    let k = (get(this) - this - O_VTABLES) / 32
+    this - k * 8
+}
+
+fn query_block(base: u64, riid: u64, out: u64) -> i32 needs { std.Unsafe } {
+    let iid = guid_at(riid)
+    let at: u64 = if iid == IID_UNKNOWN || iid == IID_CLASS_FACTORY { base }
+        else if iid == IID_OBJECT_WITH_SITE { base + O_SITE }
+        else if iid == IID_CALLBACK || iid == IID_CALLBACK2 { base + O_CALLBACK }
+        else { 0 }
+    put(out, at)
+    if at == 0 { E_NOINTERFACE } else { S_OK }
+}
+
+@c_fn("bt_query")
+fn com_query(this: u64, riid: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { query_block(base_of(this), riid, out) }
+}
+
+/// AddRef and Release: the block is never freed.
+@c_fn("bt_ref")
+fn com_ref(this: u64) -> u32 { 2 }
+
+@c_fn("bt_create")
+fn com_create(this: u64, outer: u64, riid: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { query_block(base_of(this), riid, out) }
+}
+
+@c_fn("bt_lock")
+fn com_lock(this: u64, on: i32) -> i32 { S_OK }
+
+@c_fn("bt_get_site")
+fn com_get_site(this: u64, riid: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { Com } {
+        let found = cast(get(base_of(this) + O_DIAG), guid_at(riid))
+        put(out, found)
+        if found == 0 { E_NOINTERFACE } else { S_OK }
+    } }
+}
+
+@c_fn("bt_set_site")
+fn com_set_site(this: u64, site: u64) -> i32 {
+    provide { std.Unsafe } { provide { Com, Win, Fns } {
+        let base = base_of(this)
+        if site == 0 { return S_OK }
+        if get(base + O_DIAG) != 0 { return E_FAIL }
+        let diag = cast(site, IID_DIAGNOSTICS)
+        if diag == 0 { return E_NOINTERFACE }
+        put(base + O_DIAG, diag)
+        // Subscribing from the UI thread can hang, so another thread does it. XAML still makes
+        // the callbacks on the UI thread.
+        let _ = Win.close_handle(Win.create_thread(0, 0, Fns.advise().raw(), base, 0, 0))
+        S_OK
+    } }
+}
+
+@c_fn("bt_advise")
+fn advise_thread(base: u64) -> u32 {
+    provide { std.Unsafe } { provide { Com } {
+        let service = cast(get(base + O_DIAG), IID_TREE_SERVICE3)
+        if service != 0 { let _ = Com.call_in(slot(service, 3), service, base + O_CALLBACK) }
+        0
+    } }
+}
+
+/// `relation` and `element` are structs passed by value, which Win64 does through a pointer.
+/// The four BSTRs in `element` are ours to free.
+@c_fn("bt_changed")
+fn com_changed(this: u64, relation: u64, element: u64, removed: i32) -> i32 {
+    provide { std.Unsafe } { provide { Com, Win, Fns } {
+        let base = base_of(this)
+        let handle = get(element)
+        let type_name = get(element + 40)
+        let name = get(element + 48)
+        if removed != 0 {
+            untrack(base, handle)
+        } else if (bstr_is(name, "BackgroundFill") || bstr_is(name, "BackgroundStroke"))
+            && bstr_is(type_name, "Windows.UI.Xaml.Shapes.Rectangle") {
+            track(base, handle, get(relation))
+        }
+        Win.free_bstr(get(element + 8))
+        Win.free_bstr(get(element + 32))
+        Win.free_bstr(type_name)
+        Win.free_bstr(name)
+        S_OK
+    } }
+}
+
+@c_fn("bt_state")
+fn com_state(this: u64, handle: u64, state: i32, context: u64) -> i32 { S_OK }
+
+@export("DllGetClassObject")
+pub fn dll_get_class_object(clsid: u64, riid: u64, out: u64) -> i32 {
+    provide { std.Unsafe, Win, Fns } {
+        put(out, 0)
+        if guid_at(clsid) != CLSID_TAP { return CLASS_E_CLASSNOTAVAILABLE }
+        let base = Win.heap_alloc(Win.heap(), 8, BLOCK)
+        if base == 0 { return E_FAIL }
+        for k in 0..3 {
+            let table = base + O_VTABLES + k * 40
+            put(base + k * 8, table)
+            put(table, Fns.query().raw())
+            put(table + 8, Fns.add_ref().raw())
+            put(table + 16, Fns.add_ref().raw())
+        }
+        put(base + O_VTABLES + 24, Fns.create().raw())
+        put(base + O_VTABLES + 32, Fns.lock().raw())
+        put(base + O_VTABLES + 64, Fns.set_site().raw())
+        put(base + O_VTABLES + 72, Fns.get_site().raw())
+        put(base + O_VTABLES + 104, Fns.changed().raw())
+        put(base + O_VTABLES + 112, Fns.state().raw())
+        put_wide(base + O_TAP_CLASS, "BloodTB.Tap")
+        put_wide(base + O_APP_CLASS, "BloodTB.App")
+        put_wide(base + O_TRAY, "Shell_TrayWnd")
+        put_wide(base + O_TRAY2, "Shell_SecondaryTrayWnd")
+        put_wide(base + O_BRUSH_NAME, "Windows.UI.Xaml.Media.SolidColorBrush")
+        put_wide(base + O_TREE_NAME, "Windows.UI.Xaml.Media.VisualTreeHelper")
+        query_block(base, riid, out)
+    }
+}

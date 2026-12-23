@@ -1,0 +1,20 @@
+/// `bloodtb_tap`: the DLL explorer.exe loads. It clears the taskbar's XAML background.
+Package {
+    name: "bloodtb_tap"
+    src: "src"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "@indirect", "DllGetClassObject", "bt_*",
+            "GetProcessHeap", "HeapAlloc", "CreateThread", "CloseHandle", "OpenProcess",
+            "RegisterWaitForSingleObject", "UnregisterWait", "GetModuleHandleW",
+            "SysFreeString", "WindowsCreateString", "WindowsDeleteString", "WindowsGetStringRawBuffer",
+            "RoActivateInstance", "RoGetActivationFactory",
+            "RegisterClassW", "CreateWindowExW", "DefWindowProcW", "SetWindowLongPtrW", "GetWindowLongPtrW",
+            "FindWindowW", "FindWindowExW", "GetWindowThreadProcessId", "PostMessageW", "SetTimer", "KillTimer",
+            "InvalidateRect", "GetClientRect", "GetDCEx", "ReleaseDC", "FillRect", "GetStockObject",
+            "SetWindowSubclass", "RemoveWindowSubclass", "DefSubclassProc",
+        ]
+        windows: Link { libs: ["user32", "gdi32", "comctl32", "oleaut32", "runtimeobject"] }
+    }
+}

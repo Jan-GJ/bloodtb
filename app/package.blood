@@ -1,0 +1,47 @@
+/// `bloodtb`: a tray icon that has explorer.exe load `bloodtb_tap.dll`, which clears the taskbar.
+Package {
+    name: "bloodtb"
+    entry: "bloodtb.main"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "@indirect",
+            "bloodtb_wndproc",
+            "AppendMenuW",
+            "CreatePopupMenu",
+            "CreateWindowExW",
+            "DefWindowProcW",
+            "DestroyMenu",
+            "DestroyWindow",
+            "DispatchMessageW",
+            "FindWindowExW",
+            "FindWindowW",
+            "GetCursorPos",
+            "GetMessageW",
+            "GetModuleFileNameW",
+            "GetModuleHandleW",
+            "GetProcAddress",
+            "GetTickCount64",
+            "GetWindowLongPtrW",
+            "GetWindowThreadProcessId",
+            "KillTimer",
+            "LoadIconW",
+            "LoadLibraryExW",
+            "LocalAlloc",
+            "MessageBoxW",
+            "PostMessageW",
+            "PostQuitMessage",
+            "RegisterClassExW",
+            "RegisterWindowMessageW",
+            "SetForegroundWindow",
+            "SetTimer",
+            "SetWindowLongPtrW",
+            "Shell_NotifyIconW",
+            "TrackPopupMenu",
+            "lstrcpyW",
+        ]
+        windows: Link {
+            libs: ["kernel32", "user32", "shell32"]
+        }
+    }
+}

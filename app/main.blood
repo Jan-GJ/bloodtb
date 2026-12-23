@@ -1,0 +1,183 @@
+/// The tray program: one hidden window, one icon, one menu item.
+namespace bloodtb;
+
+priv const APP_CLASS: str = "BloodTB.App"
+priv const TAP_CLASS: str = "BloodTB.Tap"
+priv const TASKBAR_CLASS: str = "Shell_TrayWnd"
+priv const ENDPOINT: str = "VisualDiagConnection"
+priv const TAP_DLL: str = "bloodtb_tap.dll"
+
+/// The tray icon's callback message.
+priv const MSG_TRAY: u32 = WM_APP + 1
+/// Asks a loaded `bloodtb_tap.dll` to attach to this process again.
+priv const MSG_TAP_ATTACH: u32 = WM_APP + 1
+priv const HWND_MESSAGE: i64 = -3
+
+priv const TIMER_RETRY: u64 = 1
+priv const RETRY_MS: u32 = 500
+priv const MAX_TRIES: i64 = 20
+/// Explorer restarting this soon after we attached may be our fault, so we stop instead of looping.
+priv const CRASH_MS: i64 = 30000
+
+// The program's state: three slots in the window's own extra bytes.
+priv const SLOT_TASKBAR_CREATED: i32 = 0
+priv const SLOT_TRY: i32 = 8
+priv const SLOT_EXIT_CODE: i32 = 16
+priv const SLOT_STARTED: i32 = 24
+priv const SLOT_BYTES: i32 = 32
+
+/// {7B1F0C52-3D6E-4E0B-9A57-2C8D1E64B0F1}
+priv const TAP_CLSID: Guid = Guid { a: 0x7B1F0C52, b: 0x3D6E, c: 0x4E0B, d: [0x9A, 0x57, 0x2C, 0x8D, 0x1E, 0x64, 0xB0, 0xF1] }
+
+priv const ERROR_PROC_NOT_FOUND: i32 = 0x8007007Fu32.to_i32()
+
+pub fn main() -> u8 {
+    provide { Win } {
+        let class = wide(APP_CLASS)
+        if Win.find_window(class, 0) != 0 { return 0 }
+        let instance = Win.module_handle(0)
+        let class_name = Win.copy_wide(Win.local_alloc(LPTR, std.ffi.CSize.from_u64(class.len() * 2)), class)
+        let wc = WndClassEx {
+            cb_size: std.mem.size_of<WndClassEx>().to_u32(),
+            wnd_proc: Win.wnd_proc(),
+            wnd_extra: SLOT_BYTES,
+            instance,
+            class_name,
+        }
+        if Win.register_class(wc) == 0 { return 1 }
+        let hwnd = Win.create_window(0, class, 0, 0, 0, 0, 0, 0, 0, 0, instance, 0)
+        if hwnd == 0 { return 1 }
+        let created = Win.register_window_message(wide("TaskbarCreated"))
+        let _ = Win.set_window_long(hwnd, SLOT_TASKBAR_CREATED, created.to_i64())
+        provide { std.Unsafe } { provide { Indirect } { start(hwnd) } }
+        let msg = Msg {}
+        while Win.get_message(mut msg, 0, 0, 0) > 0 {
+            let _ = Win.dispatch_message(msg)
+        }
+        msg.wparam.to_u8()
+    }
+}
+
+@c_fn("bloodtb_wndproc")
+pub fn wnd_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
+    provide { Win } {
+        if msg == MSG_TRAY {
+            if lp == WM_RBUTTONUP || lp == WM_LBUTTONUP { show_menu(hwnd) }
+            return 0
+        }
+        if msg == WM_TIMER {
+            provide { std.Unsafe } { provide { Indirect } { attach(hwnd) } }
+            return 0
+        }
+        if msg == WM_DESTROY {
+            let _ = Win.notify_icon(NIM_DELETE, icon_data(hwnd))
+            Win.post_quit_message(Win.get_window_long(hwnd, SLOT_EXIT_CODE).to_i32())
+            return 0
+        }
+        // Explorer restarted. The slot is still 0 for the messages `CreateWindowExW` sends.
+        if msg != WM_NULL && msg.to_i64() == Win.get_window_long(hwnd, SLOT_TASKBAR_CREATED) {
+            // The same message comes on a DPI change, when the DLL is still there.
+            let age = Win.tick_count() - Win.get_window_long(hwnd, SLOT_STARTED)
+            if age < CRASH_MS && Win.find_window_ex(HWND_MESSAGE, 0, wide(TAP_CLASS), 0) == 0 {
+                give_up(hwnd, "Explorer restarted within 30 seconds, so BloodTB stopped.")
+                return 0
+            }
+            provide { std.Unsafe } { provide { Indirect } { start(hwnd) } }
+            return 0
+        }
+        // `WM_CLOSE` destroys the window here.
+        Win.def_window_proc(hwnd, msg, wp, lp)
+    }
+}
+
+/// Adds the icon to the current taskbar and attaches to it from the first try.
+priv fn start(hwnd: u64) needs { Win, Indirect } {
+    let data = icon_data(hwnd)
+    data.flags = NIF_MESSAGE_ICON_TIP
+    data.callback = MSG_TRAY
+    data.icon = Win.load_icon(0, IDI_APPLICATION)
+    let tip = wide("BloodTB")
+    for i in 0..tip.len() { data.tip[i] = tip[i] }
+    let _ = Win.notify_icon(NIM_ADD, data)
+    let _ = Win.set_window_long(hwnd, SLOT_TRY, 1)
+    let _ = Win.set_window_long(hwnd, SLOT_STARTED, Win.tick_count())
+    attach(hwnd)
+}
+
+priv fn icon_data(hwnd: u64) -> NotifyIconData {
+    NotifyIconData { cb_size: std.mem.size_of<NotifyIconData>().to_u32(), hwnd }
+}
+
+priv fn show_menu(hwnd: u64) needs { Win } {
+    let menu = Win.create_popup_menu()
+    let _ = Win.append_menu(menu, 0, 1, wide("Quit"))
+    let pt = Point {}
+    let _ = Win.cursor_pos(mut pt)
+    // Without the foreground, and a message after it, the menu stays open on a click elsewhere.
+    let _ = Win.set_foreground(hwnd)
+    let picked = Win.track_popup_menu(menu, TPM_FLAGS, pt.x, pt.y, 0, hwnd, 0)
+    let _ = Win.post_message(hwnd, WM_NULL, 0, 0)
+    let _ = Win.destroy_menu(menu)
+    if picked == 1 { let _ = Win.destroy_window(hwnd) }
+}
+
+/// One try at getting the taskbar's process to run the TAP DLL; a failed one starts the retry timer.
+priv fn attach(hwnd: u64) needs { Win, Indirect } {
+    let _ = Win.kill_timer(hwnd, TIMER_RETRY)
+    // With no taskbar yet, "TaskbarCreated" brings us back here.
+    let taskbar = Win.find_window(wide(TASKBAR_CLASS), 0)
+    if taskbar == 0 { return }
+    let tap = Win.find_window_ex(HWND_MESSAGE, 0, wide(TAP_CLASS), 0)
+    if tap != 0 {
+        let _ = Win.post_message(tap, MSG_TAP_ATTACH, 0, 0)
+        return
+    }
+    let try_no = Win.get_window_long(hwnd, SLOT_TRY)
+    let hr = inject(taskbar, try_no)
+    if hr >= 0 { return }
+    if try_no < MAX_TRIES {
+        let _ = Win.set_window_long(hwnd, SLOT_TRY, try_no + 1)
+        let _ = Win.set_timer(hwnd, TIMER_RETRY, RETRY_MS, 0)
+        return
+    }
+    give_up(hwnd, "Could not attach to the taskbar (HRESULT 0x${hex32(hr.to_u32())}).")
+}
+
+/// Says why, then ends the program with exit code 1.
+priv fn give_up(hwnd: u64, why: str) needs { Win } {
+    let _ = Win.message_box(hwnd, wide(why), wide("BloodTB"), MB_ICONERROR)
+    let _ = Win.set_window_long(hwnd, SLOT_EXIT_CODE, 1)
+    let _ = Win.destroy_window(hwnd)
+}
+
+/// Has the process that owns `taskbar` load the TAP DLL through XAML Diagnostics.
+priv fn inject(taskbar: u64, try_no: i64) -> i32 needs { Win, Indirect } {
+    let pid: u32 = 0
+    let _ = Win.window_pid(taskbar, mut pid)
+    let xaml = Win.load_library(wide("Windows.UI.Xaml.dll"), 0, LOAD_LIBRARY_SEARCH_SYSTEM32)
+    if xaml == 0 { return ERROR_PROC_NOT_FOUND }
+    let fp = Win.proc_address(xaml, c"InitializeXamlDiagnosticsEx")
+    if fp == 0 { return ERROR_PROC_NOT_FOUND }
+    let dll = path_beside_exe(TAP_DLL)
+    Indirect.init_xaml_diagnostics(fp, wide("$ENDPOINT$try_no"), pid, 0, dll, TAP_CLSID, 0)
+}
+
+/// The full path of `name` in the program's own directory.
+priv fn path_beside_exe(name: str) -> Vec<u16> needs { Win } {
+    let path: Vec<u16> = Vec.filled(32768, 0u16)
+    let end = Win.module_file_name(0, mut path, 32768).to_u64()
+    while end > 0 && path[end - 1] != 0x5C { end -= 1 }
+    path.truncate(end)
+    for unit in wide(name) { path.push(unit) }
+    path
+}
+
+priv fn hex32(v: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..8 {
+        let d = (v.to_u64() >> (28 - 4 * i)) & 0xF
+        out.push(digits[d..d + 1])
+    }
+    out
+}

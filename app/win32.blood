@@ -1,0 +1,120 @@
+/// The Win32 surface the program uses. Handles are `u64`, and so is a pointer that is always `NULL`.
+namespace bloodtb;
+
+pub const WM_NULL: u32 = 0x0000
+pub const WM_DESTROY: u32 = 0x0002
+pub const WM_TIMER: u32 = 0x0113
+pub const WM_LBUTTONUP: i64 = 0x0202
+pub const WM_RBUTTONUP: i64 = 0x0205
+pub const WM_APP: u32 = 0x8000
+
+pub const NIM_ADD: u32 = 0
+pub const NIM_DELETE: u32 = 2
+pub const NIF_MESSAGE_ICON_TIP: u32 = 7
+
+pub const IDI_APPLICATION: u64 = 32512
+pub const MB_ICONERROR: u32 = 0x10
+/// `TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD`: the chosen item is the return value.
+pub const TPM_FLAGS: u32 = 0x0182
+pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0800
+/// `LMEM_ZEROINIT`, whose `HLOCAL` is the address itself.
+pub const LPTR: u32 = 0x0040
+
+@repr(C)
+pub struct WndClassEx {
+    cb_size: u32
+    style: u32 = 0
+    wnd_proc: std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+    cls_extra: i32 = 0
+    wnd_extra: i32 = 0
+    instance: u64 = 0
+    icon: u64 = 0
+    cursor: u64 = 0
+    background: u64 = 0
+    menu_name: u64 = 0
+    class_name: std.ffi.MutPtr<u16>
+    icon_sm: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Point { x: i32 = 0, y: i32 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct Msg {
+    hwnd: u64 = 0
+    message: u32 = 0
+    wparam: u64 = 0
+    lparam: i64 = 0
+    time: u32 = 0
+    pt: Point = Point {}
+    private: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Guid { a: u32 = 0, b: u16 = 0, c: u16 = 0, d: [u8; 8] = [0u8; 8] }
+
+/// `NOTIFYICONDATAW`, 976 bytes on Win64.
+@repr(C)
+pub struct NotifyIconData {
+    cb_size: u32
+    hwnd: u64
+    id: u32 = 1
+    flags: u32 = 0
+    callback: u32 = 0
+    icon: u64 = 0
+    tip: [u16; 128] = [0u16; 128]
+    state: u32 = 0
+    state_mask: u32 = 0
+    info: [u16; 256] = [0u16; 256]
+    version: u32 = 0
+    info_title: [u16; 64] = [0u16; 64]
+    info_flags: u32 = 0
+    guid: Guid = Guid {}
+    balloon_icon: u64 = 0
+}
+
+pub extern service Win {
+    fn def_window_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "DefWindowProcW";
+    fn register_class(wc: WndClassEx) -> u16 = "RegisterClassExW";
+    fn create_window(ex: u32, @ptr class: [u16], title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExW";
+    fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow";
+    fn get_message(mut msg: Msg, hwnd: u64, first: u32, last: u32) -> i32 = "GetMessageW";
+    fn dispatch_message(msg: Msg) -> i64 = "DispatchMessageW";
+    fn post_message(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i32 = "PostMessageW";
+    fn post_quit_message(code: i32) = "PostQuitMessage";
+    fn register_window_message(@ptr name: [u16]) -> u32 = "RegisterWindowMessageW";
+    fn find_window(@ptr class: [u16], title: u64) -> u64 = "FindWindowW";
+    fn find_window_ex(parent: i64, after: u64, @ptr class: [u16], title: u64) -> u64 = "FindWindowExW";
+    fn window_pid(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId";
+    fn get_window_long(hwnd: u64, index: i32) -> i64 = "GetWindowLongPtrW";
+    fn set_window_long(hwnd: u64, index: i32, value: i64) -> i64 = "SetWindowLongPtrW";
+    fn set_timer(hwnd: u64, id: u64, ms: u32, func: u64) -> u64 = "SetTimer";
+    fn tick_count() -> i64 = "GetTickCount64";
+    fn kill_timer(hwnd: u64, id: u64) -> i32 = "KillTimer";
+    fn message_box(hwnd: u64, @ptr text: [u16], @ptr title: [u16], flags: u32) -> i32 = "MessageBoxW";
+    fn load_icon(instance: u64, id: u64) -> u64 = "LoadIconW";
+    fn notify_icon(op: u32, data: NotifyIconData) -> i32 = "Shell_NotifyIconW";
+    fn create_popup_menu() -> u64 = "CreatePopupMenu";
+    fn append_menu(menu: u64, flags: u32, id: u64, @ptr text: [u16]) -> i32 = "AppendMenuW";
+    fn track_popup_menu(menu: u64, flags: u32, x: i32, y: i32, reserved: i32, hwnd: u64, rect: u64) -> i32 = "TrackPopupMenu";
+    fn destroy_menu(menu: u64) -> i32 = "DestroyMenu";
+    fn cursor_pos(mut pt: Point) -> i32 = "GetCursorPos";
+    fn set_foreground(hwnd: u64) -> i32 = "SetForegroundWindow";
+    fn module_handle(name: u64) -> u64 = "GetModuleHandleW";
+    fn module_file_name(module: u64, @ptr mut buf: [u16], len: u32) -> u32 = "GetModuleFileNameW";
+    fn load_library(@ptr name: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW";
+    fn proc_address(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+    fn local_alloc(flags: u32, bytes: std.ffi.CSize) -> std.ffi.MutPtr<u16> = "LocalAlloc";
+    fn copy_wide(dst: std.ffi.MutPtr<u16>, @ptr src: [u16]) -> std.ffi.MutPtr<u16> = "lstrcpyW";
+    @c_symbol("bloodtb_wndproc")
+    fn wnd_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+}
+
+/// Calls through an address that `GetProcAddress` returned.
+pub extern service Indirect {
+    /// `InitializeXamlDiagnosticsEx(endPointName, pid, wszDllXamlDiagnostics, wszTAPDllName, tapClsid, wszInitializationData)`.
+    @indirect priv fn init_xaml_diagnostics(fp: u64, @ptr endpoint: [u16], pid: u32, diagnostics: u64, @ptr tap: [u16], clsid: Guid, data: u64) -> i32;
+}
+
+/// `s` as a NUL-terminated `LPCWSTR` argument.
+pub fn wide(s: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(s) }
