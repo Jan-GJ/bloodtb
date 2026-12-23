@@ -62,6 +62,8 @@ What to know:
 
 The DLL unloads only when none of Explorer's threads can still be in it. If it can't be sure, it stays loaded but idle, because the alternative is a crash in Explorer.
 
+One assumption is not documented by Microsoft: XAML loads the DLL and never gives that reference back, so BloodTB does it. That was tested on build 26300. If a later Windows version starts doing it itself, Explorer could crash and restart once when the DLL leaves. BloodTB then stops instead of trying again.
+
 ## Signature
 
 The files are **not signed**, so Windows can't tell you who made them. The zip has a `SHA256SUMS` file. That lets you check that the files are complete, not who made them.
