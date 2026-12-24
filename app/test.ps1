@@ -1,8 +1,7 @@
 # Tests the tray program without touching Explorer. It builds a copy whose window classes are
 # renamed, so that XAML Diagnostics is aimed at a window of this script instead of the taskbar.
-# Instead of anti-cheats, that copy watches "Windows Connect Now" (wcncsvc), a service that is
-# normally stopped and that any user may start and stop. Part "pause" does that.
-param([Parameter(Mandatory)][string]$Blood, [Parameter(Mandatory)][string]$Clang, [ValidateSet('all', 'tray', 'attach', 'pause')][string]$Part = 'all')
+# Part "host" uses a program with XAML taskbars of its own in place of Explorer.
+param([Parameter(Mandatory)][string]$Blood, [Parameter(Mandatory)][string]$Clang, [ValidateSet('all', 'tray', 'attach', 'host')][string]$Part = 'all')
 $ErrorActionPreference = 'Stop'
 $prefix = "BloodTBTest$PID"  # its own class names, so parts can run side by side
 $dir = Join-Path ([IO.Path]::GetTempPath()) "bloodtb-test-$PID"
@@ -10,13 +9,11 @@ $dir = Join-Path ([IO.Path]::GetTempPath()) "bloodtb-test-$PID"
 Copy-Item "$PSScriptRoot\*.blood", "$PSScriptRoot\build.ps1" $dir
 $src = Get-Content "$dir\main.blood" -Raw
 $names = @{
-    '"BloodTB.App"' = "`"$prefix.App`""; '"BloodTB.Leave"' = "`"$prefix.Leave`""; '"BloodTB.Gone"' = "`"$prefix.Gone`""
+    '"BloodTB.App"' = "`"$prefix.App`""; '"BloodTB.Tap"' = "`"$prefix.Tap`""
     '"Shell_TrayWnd"' = "`"$prefix.Tray`""; '"bloodtb_tap.dll"' = "`"$prefix.dll`""; 'CRASH_MS: i64 = 30000' = 'CRASH_MS: i64 = 2500'
-    '"BEService"' = '"wcncsvc"'; '"EasyAntiCheat"' = '"BloodTB test 1"'; '"EasyAntiCheat_EOS"' = '"BloodTB test 2"'; '"EAAntiCheatService"' = '"BloodTB test 3"'
-    '"FACEITService"' = '"BloodTB test 4"'; '"vgc"' = '"BloodTB test 5"'; '"AntiCheatExpert Service"' = '"BloodTB test 6"'
 }
 # Only the attach part needs an endpoint that doesn't exist.
-if ($Part -ne 'pause') { $names['"VisualDiagConnection"'] = '"VisualDiagConnection9"' }
+if ($Part -ne 'host') { $names['"VisualDiagConnection"'] = '"VisualDiagConnection9"' }
 foreach ($r in $names.GetEnumerator() | ForEach-Object { , @($_.Key, $_.Value) }) {
     if (-not $src.Contains($r[0])) { throw "main.blood has no $($r[0]) to rename" }
     $src = $src.Replace($r[0], $r[1])
@@ -112,37 +109,54 @@ public static class W {
     if ($box) { [void][T.U]::PostMessageW($box, 0x10, 0, 0) }
     Check 'then exit 1' ($p.WaitForExit(5000) -and $p.ExitCode -eq 1) "exit=$($p.ExitCode)"
     }
-    if ($Part -eq 'pause') {
-    # The real thing with a stand-in for Explorer: tap\test\host.cpp, which has two XAML taskbars.
-    if ((Get-Service wcncsvc).Status -ne 'Stopped') { throw 'the service wcncsvc is in use, so this part cannot run' }
-    & "$PSScriptRoot\..\tap\test.ps1" -Blood $Blood -Clang $Clang -Prefix $prefix -Keep $dir
-    function Start-HostApp { $script:procs += ($x = Start-Process "$dir\host.exe" -ArgumentList $prefix, "`"$dir\$prefix.dll`"", 0 -PassThru); [void](Wait-For { [T.U]::FindWindowW("$prefix.Tray", $any) -ne 0 } 10000); Start-Sleep -Milliseconds 700; $x }
+    if ($Part -eq 'host') {
+    & "$PSScriptRoot\..\tap\test\build.ps1" -Blood $Blood -Clang $Clang -Prefix $prefix -Dir $dir
+    $dll = "$dir\$prefix.dll"
+    function Start-HostApp { $script:procs += ($x = Start-Process "$dir\host.exe" -ArgumentList $prefix -PassThru); [void](Wait-For { [T.U]::FindWindowW("$prefix.Other", $any) -ne 0 } 10000); Start-Sleep -Milliseconds 700; $x }
     function Test-Loaded { $taskbars.Refresh(); [bool]($taskbars.Modules.ModuleName -eq "$prefix.dll") }
-    function Get-State { [int][T.U]::SendMessageW([T.U]::FindWindowW("$prefix.Tray", $any), 0x8064, 0, 0) }
-    $clear = { (Get-State) -eq 1 -and (Test-Loaded) }; $normal = { (Get-State) -eq 2 -and -not (Test-Loaded) }
+    function Send-Host([string]$window, [int]$msg, [int]$w = 0) { [int][T.U]::SendMessageW([T.U]::FindWindowW("$prefix.$window", $any), $msg, $w, 0) }
+    # 0x8064 returns 1: all clear, 2: all original. 0x8065 replaces the second thread's XAML. 0x8066 keeps changing the tree.
+    $clear = { (Send-Host Tray 0x8064) -eq 1 -and (Test-Loaded) }; $normal = { (Send-Host Tray 0x8064) -eq 2 }
     function Measure-Wait($f) { $c = [Diagnostics.Stopwatch]::StartNew(); $ok = Wait-For $f 10000; [bool]$ok; "$($c.ElapsedMilliseconds)ms" }
+    function Stop-App([switch]$Kill) { if ($Kill) { $p.Kill() } else { [void][T.U]::PostMessageW($h, 0x10, 0, 0) }; [void]$p.WaitForExit(5000) }
     $taskbars = Start-HostApp
     $p, $h = Start-App; $procs += $p
-    $ok, $ms = Measure-Wait $clear; Check 'both taskbars clear, DLL loaded' $ok $ms
-    foreach ($n in 1..3) {
-        Start-Service wcncsvc; $ok, $ms = Measure-Wait $normal; Check "$n. service starts: taskbars normal, DLL unloaded" $ok $ms
-        Stop-Service wcncsvc; $ok, $ms = Measure-Wait $clear; Check "$n. service stops: clear again" $ok $ms
-    }
+    $ok, $ms = Measure-Wait $clear; Check 'both taskbars clear' $ok $ms
+    if (-not $ok) { throw 'the DLL does not work in the test host, so the rest says nothing' }
     [void][T.U]::SendMessageW($h, [T.U]::RegisterWindowMessageW('TaskbarCreated'), 0, 0)
     Start-Sleep 1; Check 'TaskbarCreated from the same process changes nothing' ((& $clear) -and -not $p.HasExited)
-    [void][T.U]::PostMessageW($h, 0x10, 0, 0)
-    $ok, $ms = Measure-Wait $normal; Check 'Quit: taskbars normal, DLL unloaded' ($ok -and $p.WaitForExit(5000) -and $p.ExitCode -eq 0) $ms
-    Start-Service wcncsvc
-    $p, $h = Start-App; $procs += $p
-    Start-Sleep 2; Check 'started while the service runs: does nothing' (& $normal)
-    Stop-Service wcncsvc; $ok, $ms = Measure-Wait $clear; Check 'and attaches when it stops' $ok $ms
-    $p.Kill(); $p.WaitForExit()
-    $p, $h = Start-App; $procs += $p  # the DLL of the killed one is still on its way out
-    Start-Sleep 2; $ok, $ms = Measure-Wait $clear; Check 'killed and started again at once: clear' $ok
-    $p.Kill(); $p.WaitForExit(); $ok, $ms = Measure-Wait $normal; Check 'killed: taskbars normal, DLL unloaded' $ok $ms
+    Stop-App; $ok, $ms = Measure-Wait $normal; Check 'Quit: taskbars normal, DLL stays, idle' ($ok -and $p.ExitCode -eq 0 -and (Test-Loaded)) $ms
+
+    # Off and on while elements come and go and the other thread's XAML is replaced.
+    $bad = 0; $rounds = 40
+    foreach ($n in 1..$rounds) {
+        foreach ($w in 'Tray', 'Other') { [void](Send-Host $w 0x8066 ($n % 2)) }
+        [void](Send-Host Other 0x8065)
+        $p, $h = Start-App; $procs += $p
+        if (-not (Measure-Wait $clear)[0]) { $bad++ }
+        [void](Send-Host Other 0x8065)
+        Stop-App -Kill:($n % 3 -eq 0)
+        if (-not (Measure-Wait $normal)[0] -or -not (Test-Loaded)) { $bad++ }
+        if ($taskbars.HasExited) { $bad++; break }
+    }
+    foreach ($w in 'Tray', 'Other') { [void](Send-Host $w 0x8066 0) }
+    Check "$rounds times off and on" ($bad -eq 0) "failed: $bad"
+
+    $p, $h = Start-App; $procs += $p; [void](Measure-Wait $clear)
+    Stop-App -Kill
+    $p, $h = Start-App; $procs += $p  # the DLL may not have noticed the end of the killed one yet
+    Start-Sleep 1; Check 'killed and started again at once: clear' (& $clear)
+
+    # Ask XAML for a second subscription, the way version 0.2.0 did. Each one that gets through opens a window.
+    Add-Type -Namespace T -Name X -MemberDefinition '[DllImport("Windows.UI.Xaml", CharSet=CharSet.Unicode)] public static extern int InitializeXamlDiagnosticsEx(string e, int pid, string d, string tap, Guid clsid, string data);'
+    $hr = [T.X]::InitializeXamlDiagnosticsEx('VisualDiagConnection1', $taskbars.Id, $any, $dll, '7B1F0C52-3D6E-4E0B-9A57-2C8D1E64B0F1', $any)
+    Start-Sleep 1; $subscribed = 0; $w = [IntPtr]::Zero
+    while (($w = [T.U]::FindWindowExW(-3, $w, "$prefix.Tap", $any)) -ne 0) { $subscribed++ }
+    Check 'a second subscription is refused' ($subscribed -eq 1 -and (& $clear)) ("subscribed {0} times, HRESULT 0x{1:X8}" -f $subscribed, $hr)
+    Stop-App; $ok, $ms = Measure-Wait $normal; Check 'and Quit still works' $ok $ms
     Check 'the host survived all of it' (-not $taskbars.HasExited)
 
-    $p, $h = Start-App; $procs += $p; $ok, $ms = Measure-Wait $clear
+    $p, $h = Start-App; $procs += $p; [void](Measure-Wait $clear)
     Start-Sleep 3; $taskbars.Kill(); $taskbars.WaitForExit(); $taskbars = Start-HostApp
     [void][T.U]::PostMessageW($h, [T.U]::RegisterWindowMessageW('TaskbarCreated'), 0, 0)
     $ok, $ms = Measure-Wait $clear; Check 'Explorer restarts later: attaches again' ($ok -and -not $p.HasExited) $ms
@@ -154,7 +168,6 @@ public static class W {
     }
 }
 finally {
-    if ($Part -eq 'pause') { Stop-Service wcncsvc -ErrorAction SilentlyContinue }
     foreach ($x in $procs) { if (-not $x.HasExited) { $x.Kill(); $x.WaitForExit() } }
     Remove-Item $dir -Recurse -Force
 }

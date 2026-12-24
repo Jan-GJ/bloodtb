@@ -3,11 +3,15 @@
 /// explorer.exe loads this DLL and calls `DllGetClassObject`. XAML then hands us its diagnostics
 /// object (`SetSite`) and reports every element it adds or removes (`OnVisualTreeChange`). We keep
 /// the taskbar's `BackgroundFill` and `BackgroundStroke` rectangles and swap their brush for a
-/// transparent one until the BloodTB process ends or asks us to leave. Then we put the brushes
-/// back and unload.
+/// transparent one while the BloodTB process is alive. After that we stay loaded, idle, until
+/// Explorer ends, and a new BloodTB process only wakes us up.
 ///
-/// All state is one zeroed heap block: three COM interfaces, their vtables, the tracked
-/// rectangles, the threads XAML calls us on and a few wide strings.
+/// Subscribing is the dangerous part: XAML walks the elements of every thread in Explorer, and fails
+/// fast (0xC000027B) on one it can't resolve. Version 0.2.0 left and came back while Explorer ran, and
+/// that crashed it. So we subscribe once for each Explorer process, as TranslucentTB does.
+///
+/// All state is one zeroed heap block that lives as long as Explorer: three COM interfaces, their
+/// vtables, the tracked rectangles and a few wide strings.
 namespace bloodtb_tap;
 
 // ── Layout of the block ─────────────────────────────────────────────────────────────────────
@@ -15,38 +19,30 @@ namespace bloodtb_tap;
 const O_SITE: u64 = 8        // interface pointers: +0 IClassFactory, +8 IObjectWithSite,
 const O_CALLBACK: u64 = 16   // +16 IVisualTreeServiceCallback2
 const O_DIAG: u64 = 24
-const O_TASKBAR: u64 = 32    // the taskbar thread's entry in the thread table
-const O_MODULE: u64 = 40
-const O_REFS: u64 = 48       // COM references to us
+const O_HWND: u64 = 32
+const O_WAIT: u64 = 40
+const O_PROC: u64 = 48
 const O_BRUSH: u64 = 56
 const O_TREE: u64 = 64
-const O_LEAVING: u64 = 72    // 1: the taskbar stays normal, 2: XAML has let go of us as well
-const O_STAY: u64 = 80       // 1: unloading isn't safe any more
-const O_TICKET: u64 = 88     // the current try at leaving
-const O_WAITS: u64 = 96      // two handles: the app's process and its "leave" event
-const O_GONE: u64 = 112      // the event that tells the app we have left
-const O_LOCK: u64 = 120      // an SRWLOCK for O_REFS and for taking a thread entry
 const O_VTABLES: u64 = 128   // three tables of five slots
 const O_RECTS: u64 = 256     // RECTS entries: element handle, frame handle, IShape, original fill
 const RECTS: u64 = 24
-const O_THREADS: u64 = 1024  // THREADS entries: thread id, message window, call depth, 1 once it left
-const THREADS: u64 = 16
-const O_TAP_NAME: u64 = 1536
-const O_APP_CLASS: u64 = 1600
-const O_LEAVE_NAME: u64 = 1664
-const O_GONE_NAME: u64 = 2048
-const O_STATIC: u64 = 1728
-const O_TRAY: u64 = 1760
-const O_TRAY2: u64 = 1824
-const O_BRUSH_NAME: u64 = 1888
-const O_TREE_NAME: u64 = 1968
-const BLOCK: u64 = 2560
+const O_TAP_CLASS: u64 = 1024  // room for 31 characters each, more for the last three
+const O_APP_CLASS: u64 = 1088
+const O_TRAY: u64 = 1152
+const O_TRAY2: u64 = 1216
+const O_BRUSH_NAME: u64 = 1280
+const O_TREE_NAME: u64 = 1360
+const O_ONCE_NAME: u64 = 1440
+const BLOCK: u64 = 2048
 
-const MSG_LEAVE: u32 = 0x8001
+const MSG_ATTACH: u32 = 0x8001   // the app started
+const MSG_DIED: u32 = 0x8002     // the app's process ended
 const S_OK: i32 = 0
 const E_NOINTERFACE: i32 = -2147467262
 const E_FAIL: i32 = -2147467259
 const CLASS_E_CLASSNOTAVAILABLE: i32 = -2147221231
+const ERROR_ALREADY_EXISTS: u32 = 183
 
 // ── GUIDs as two little-endian words ────────────────────────────────────────────────────────
 
@@ -73,25 +69,26 @@ const IID_ELEMENT: Guid = Guid { lo: 0x4B7C4A99A391D09B, hi: 0xBF6F1FD0A56F8D9D 
 @repr(C)
 pub struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
 
+@repr(C)
+pub struct WndClass {
+    style: u32, wnd_proc: u64, cls_extra: i32, wnd_extra: i32, instance: u64,
+    icon: u64, cursor: u64, background: u64, menu_name: u64, class_name: u64,
+}
+
 // ── Windows. Pointers and handles are plain words: Win64 passes both the same way ───────────
 
 shareable extern service Win {
     fn heap() -> u64 = "GetProcessHeap";
     fn heap_alloc(heap: u64, flags: u32, size: u64) -> u64 = "HeapAlloc";
-    fn heap_free(heap: u64, flags: u32, block: u64) -> i32 = "HeapFree";
     fn create_thread(attrs: u64, stack: u64, start: u64, param: u64, flags: u32, id: u64) -> u64 = "CreateThread";
     fn close_handle(h: u64) -> i32 = "CloseHandle";
     fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
-    fn open_event(access: u32, inherit: i32, name: u64) -> u64 = "OpenEventW";
-    fn set_event(h: u64) -> i32 = "SetEvent";
-    fn wait_any(count: u32, handles: u64, all: i32, ms: u32) -> u32 = "WaitForMultipleObjects";
-    fn lock(l: u64) = "AcquireSRWLockExclusive";
-    fn unlock(l: u64) = "ReleaseSRWLockExclusive";
-    fn sleep(ms: u32) = "Sleep";
-    fn thread_id() -> u32 = "GetCurrentThreadId";
-    fn module_of(flags: u32, addr: u64, mut module: u64) -> i32 = "GetModuleHandleExW";
-    fn free_library(module: u64) -> i32 = "FreeLibrary";
-    fn free_library_and_exit(module: u64, code: u32) = "FreeLibraryAndExitThread";
+    fn register_wait(mut wait: u64, h: u64, callback: u64, ctx: u64, ms: u32, flags: u32) -> i32 = "RegisterWaitForSingleObject";
+    fn unregister_wait(wait: u64) -> i32 = "UnregisterWait";
+    fn module_handle(name: u64) -> u64 = "GetModuleHandleW";
+    fn module_of(flags: u32, address: u64, mut module: u64) -> i32 = "GetModuleHandleExW";
+    fn create_mutex(attrs: u64, owner: i32, name: u64) -> u64 = "CreateMutexW";
+    fn last_error() -> u32 = "GetLastError";
 
     fn free_bstr(s: u64) = "SysFreeString";
     fn hstring_new(s: u64, len: u32, mut out: u64) -> i32 = "WindowsCreateString";
@@ -100,12 +97,15 @@ shareable extern service Win {
     fn ro_activate(class_id: u64, mut out: u64) -> i32 = "RoActivateInstance";
     fn ro_factory(class_id: u64, iid: Guid, mut out: u64) -> i32 = "RoGetActivationFactory";
 
+    fn register_class(wc: WndClass) -> u16 = "RegisterClassW";
     fn create_window(ex: u32, cls: u64, title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExW";
+    fn def_window_proc(h: u64, msg: u32, w: u64, l: u64) -> u64 = "DefWindowProcW";
+    fn set_window_long(h: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW";
+    fn get_window_long(h: u64, index: i32) -> u64 = "GetWindowLongPtrW";
     fn find_window(cls: u64, title: u64) -> u64 = "FindWindowW";
     fn find_window_ex(parent: u64, after: u64, cls: u64, title: u64) -> u64 = "FindWindowExW";
     fn window_pid(h: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId";
-    fn send(h: u64, msg: u32, w: u64, l: u64) -> u64 = "SendMessageW";
-    fn send_timeout(h: u64, msg: u32, w: u64, l: u64, flags: u32, ms: u32, mut result: u64) -> u64 = "SendMessageTimeoutW";
+    fn post(h: u64, msg: u32, w: u64, l: u64) -> i32 = "PostMessageW";
     fn set_timer(h: u64, id: u64, ms: u32, callback: u64) -> u64 = "SetTimer";
     fn kill_timer(h: u64, id: u64) -> i32 = "KillTimer";
     fn invalidate(h: u64, rect: u64, erase: i32) -> i32 = "InvalidateRect";
@@ -132,17 +132,17 @@ shareable extern service Com {
 /// Link-time addresses of our own callbacks.
 shareable extern service Fns {
     @c_symbol("bt_query") fn query() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
-    @c_symbol("bt_add_ref") fn add_ref() -> std.ffi.CFn<fn(u64) -> u32>;
-    @c_symbol("bt_release") fn release() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("bt_ref") fn add_ref() -> std.ffi.CFn<fn(u64) -> u32>;
     @c_symbol("bt_create") fn create() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>;
     @c_symbol("bt_lock") fn lock() -> std.ffi.CFn<fn(u64, i32) -> i32>;
     @c_symbol("bt_set_site") fn set_site() -> std.ffi.CFn<fn(u64, u64) -> i32>;
     @c_symbol("bt_get_site") fn get_site() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
     @c_symbol("bt_changed") fn changed() -> std.ffi.CFn<fn(u64, u64, u64, i32) -> i32>;
     @c_symbol("bt_state") fn state() -> std.ffi.CFn<fn(u64, u64, i32, u64) -> i32>;
-    @c_symbol("bt_live") fn live() -> std.ffi.CFn<fn(u64) -> u32>;
-    @c_symbol("bt_message") fn message() -> std.ffi.CFn<fn(u64, u32, u64, u64, u64, u64) -> u64>;
+    @c_symbol("bt_advise") fn advise() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("bt_wndproc") fn wndproc() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>;
     @c_symbol("bt_paint") fn paint() -> std.ffi.CFn<fn(u64, u32, u64, u64, u64, u64) -> u64>;
+    @c_symbol("bt_died") fn died() -> std.ffi.CFn<fn(u64, u8)>;
 }
 
 // ── Raw memory ──────────────────────────────────────────────────────────────────────────────
@@ -257,8 +257,8 @@ fn track(base: u64, handle: u64, parent: u64) needs { std.Unsafe, Com, Win, Fns 
             put(r + 8, frame)
             put(r + 16, shape)
             put(r + 24, 0)
-            put(base + O_TASKBAR, my_entry(base))
-            if get(base + O_LEAVING) == 0 { apply(base) }
+            open_window(base)
+            if get(base + O_PROC) != 0 { apply(base) }
             return
         }
     }
@@ -310,7 +310,7 @@ fn apply(base: u64) needs { std.Unsafe, Com, Win, Fns } {
             if get(r + 24) == 0 { waiting = true } else { let _ = Com.call_in(slot(shape, 7), shape, brush) }
         }
     }
-    if waiting { let _ = Win.set_timer(get(get(base + O_TASKBAR) + 8), 1, 100, 0) }
+    if waiting { let _ = Win.set_timer(get(base + O_HWND), 1, 100, 0) }
     paint_taskbars(base, true)
 }
 
@@ -331,26 +331,25 @@ fn restore(base: u64) needs { std.Unsafe, Com, Win, Fns } {
 /// Nothing covers the taskbar window once its XAML is clear, so it has to paint black, which
 /// the compositor shows as transparent. [[bt_paint]] does that on every taskbar.
 fn paint_taskbars(base: u64, on: bool) needs { Win, Fns } {
-    paint_taskbar(base, Win.find_window(base + O_TRAY, 0), on)
+    paint_taskbar(Win.find_window(base + O_TRAY, 0), on)
     let h = Win.find_window_ex(0, 0, base + O_TRAY2, 0)
     loop {
         if h == 0 { break }
-        paint_taskbar(base, h, on)
+        paint_taskbar(h, on)
         h = Win.find_window_ex(0, h, base + O_TRAY2, 0)
     }
 }
 
-fn paint_taskbar(base: u64, h: u64, on: bool) needs { Win, Fns } {
+fn paint_taskbar(h: u64, on: bool) needs { Win, Fns } {
     if h == 0 { return }
     let proc = Fns.paint().raw()
-    if on { let _ = Win.subclass(h, proc, 1, base) } else { let _ = Win.unsubclass(h, proc, 1) }
+    if on { let _ = Win.subclass(h, proc, 1, 0) } else { let _ = Win.unsubclass(h, proc, 1) }
     let _ = Win.invalidate(h, 0, 1)
 }
 
 @c_fn("bt_paint")
-fn on_taskbar_message(h: u64, msg: u32, w: u64, l: u64, id: u64, base: u64) -> u64 {
-    provide { std.Unsafe } { provide { Win, Fns } {
-        let entry = enter(base)
+fn on_taskbar_message(h: u64, msg: u32, w: u64, l: u64, id: u64, data: u64) -> u64 {
+    provide { Win, Fns } {
         if msg == 0x000F {
             let r = Rect { left: 0, top: 0, right: 0, bottom: 0 }
             let _ = Win.client_rect(h, mut r)
@@ -361,181 +360,70 @@ fn on_taskbar_message(h: u64, msg: u32, w: u64, l: u64, id: u64, base: u64) -> u
             }
         }
         if msg == 0x0082 { let _ = Win.unsubclass(h, Fns.paint().raw(), 1) }
-        let result = Win.def_subclass_proc(h, msg, w, l)
-        exit(entry)
-        result
-    } }
+        Win.def_subclass_proc(h, msg, w, l)
+    }
 }
 
-// ── The threads XAML calls us on ────────────────────────────────────────────────────────────
-//
-// Unloading is only safe while none of them is in our code, or about to call it. Each gets a
-// message window, so that leaving can stop it at its message loop, and a count of the calls of
-// ours on its stack, because the taskbar can run a message loop inside one (an open menu does).
+// ── Following the app: a message window on the taskbar's own thread ─────────────────────────
 
-/// Whether entry `t` still belongs to a running thread. Its window dies with the thread.
-fn is_live(t: u64) -> bool needs { std.Unsafe, Win } {
-    let pid: u32 = 0
-    get(t) != 0 && (get(t + 8) == 0 || Win.window_pid(get(t + 8), mut pid).to_u64() == get(t))
-}
-
-/// This thread's entry, made on its first call. 0 if there is no room, and then we never unload.
-fn my_entry(base: u64) -> u64 needs { std.Unsafe, Win, Fns } {
-    let me = Win.thread_id().to_u64()
-    for i in 0..THREADS {
-        let t = base + O_THREADS + i * 32
-        if get(t) == me && is_live(t) { return t }
-    }
-    let mine: u64 = 0
-    Win.lock(base + O_LOCK)
-    for i in 0..THREADS {
-        let t = base + O_THREADS + i * 32
-        if mine == 0 && !is_live(t) {
-            mine = t
-            for k in 1..4 { put(t + k * 8, 0) }
-            put(t, me)
-        }
-    }
-    Win.unlock(base + O_LOCK)
-    if mine == 0 {
-        put(base + O_STAY, 1)
-        return 0
-    }
+fn open_window(base: u64) needs { std.Unsafe, Com, Win, Fns } {
+    if get(base + O_HWND) != 0 { return }
+    let inst = Win.module_handle(0)
+    let _ = Win.register_class(WndClass {
+        style: 0, wnd_proc: Fns.wndproc().raw(), cls_extra: 0, wnd_extra: 0, instance: inst,
+        icon: 0, cursor: 0, background: 0, menu_name: 0, class_name: base + O_TAP_CLASS,
+    })
     // Parent -3 is HWND_MESSAGE: a window that only receives messages.
-    let h = Win.create_window(0, base + O_STATIC, base + O_TAP_NAME, 0, 0, 0, 0, 0, 0xFFFFFFFFFFFFFFFD, 0, 0, 0)
-    let _ = Win.subclass(h, Fns.message().raw(), 1, base)
-    put(mine + 8, h)
-    mine
+    let h = Win.create_window(0, base + O_TAP_CLASS, 0, 0, 0, 0, 0, 0, 0xFFFFFFFFFFFFFFFD, 0, inst, 0)
+    let _ = Win.set_window_long(h, -21, base)
+    put(base + O_HWND, h)
+    attach(base)
 }
 
-fn enter(base: u64) -> u64 needs { std.Unsafe, Win, Fns } {
-    let t = my_entry(base)
-    if t != 0 { put(t + 16, get(t + 16) + 1) }
-    t
-}
-
-fn exit(t: u64) needs { std.Unsafe } {
-    if t != 0 { put(t + 16, get(t + 16) - 1) }
-}
-
-/// The first entry from `i` on that is in use and hasn't left, or THREADS.
-fn next_entry(base: u64, i: u64) -> u64 needs { std.Unsafe, Win } {
-    for k in i..THREADS {
-        let t = base + O_THREADS + k * 32
-        if is_live(t) && get(t + 24) == 0 { return k }
+/// Finds the running app, watches its process, and clears the taskbar.
+fn attach(base: u64) needs { std.Unsafe, Com, Win, Fns } {
+    if get(base + O_PROC) != 0 { return }
+    let app = Win.find_window(base + O_APP_CLASS, 0)
+    if app == 0 { return }
+    let pid: u32 = 0
+    let _ = Win.window_pid(app, mut pid)
+    let process = Win.open_process(0x00100000, 0, pid)
+    if process == 0 { return }
+    let wait: u64 = 0
+    if Win.register_wait(mut wait, process, Fns.died().raw(), base, 0xFFFFFFFF, 8) == 0 {
+        let _ = Win.close_handle(process)
+        return
     }
-    THREADS
+    put(base + O_PROC, process)
+    put(base + O_WAIT, wait)
+    apply(base)
 }
 
-/// Our message window's procedure, in front of the one of its class ("Static"). It is no class of
-/// our own, because that would outlive the DLL.
-@c_fn("bt_message")
-fn on_message(h: u64, msg: u32, w: u64, l: u64, id: u64, base: u64) -> u64 {
+/// Runs on a pool thread, so it only passes the news on to the taskbar's thread.
+@c_fn("bt_died")
+fn on_app_died(base: u64, timed_out: u8) {
+    provide { std.Unsafe, Win } { let _ = Win.post(get(base + O_HWND), MSG_DIED, 0, 0) }
+}
+
+@c_fn("bt_wndproc")
+fn on_message(h: u64, msg: u32, w: u64, l: u64) -> u64 {
     provide { std.Unsafe } { provide { Com, Win, Fns } {
-        if msg != MSG_LEAVE && msg != 0x0113 { return Win.def_subclass_proc(h, msg, w, l) }
-        let entry = enter(base)
-        let result: u64 = 0
-        if msg == MSG_LEAVE {
-            if leave(base, entry, w, l) { result = 1 }
-        } else {
+        let base = Win.get_window_long(h, -21)
+        if base == 0 { return Win.def_window_proc(h, msg, w, l) }
+        if msg == MSG_ATTACH {
+            attach(base)
+        } else if msg == MSG_DIED {
+            let _ = Win.unregister_wait(get(base + O_WAIT))
+            let _ = Win.close_handle(get(base + O_PROC))
+            put(base + O_PROC, 0)
+            restore(base)
+            attach(base) // a new app may have started in the meantime
+        } else if msg == 0x0113 {
             let _ = Win.kill_timer(h, 1)
-            if get(base + O_LEAVING) == 0 { apply(base) }
-        }
-        exit(entry)
-        result
-    } }
-}
-
-/// One thread's part in leaving, on that thread. It passes the message on and waits, so by the time
-/// the last thread unsubscribes, all of them are stopped here and XAML can't be calling us.
-/// False if that didn't work out; then nothing but the brushes has changed and we try again.
-fn leave(base: u64, entry: u64, i: u64, ticket: u64) -> bool needs { std.Unsafe, Com, Win, Fns } {
-    if entry == 0 || ticket != get(base + O_TICKET) { return false }
-    let is_taskbar = entry == get(base + O_TASKBAR)
-    if is_taskbar { restore(base) }
-    if get(entry + 16) != 1 { return false }
-    if get(base + O_LEAVING) < 2 {
-        let next = next_entry(base, i + 1)
-        if next < THREADS {
-            // SMTO_BLOCK | SMTO_ABORTIFHUNG. A thread that is late finds that its ticket is void.
-            let done: u64 = 0
-            let h = get(base + O_THREADS + next * 32 + 8)
-            if Win.send_timeout(h, MSG_LEAVE, next, ticket, 3, 200, mut done) == 0 { put(base + O_TICKET, ticket + 1) }
-            if done != 1 { return false }
+            if get(base + O_PROC) != 0 { apply(base) }
         } else {
-            let service = cast(get(base + O_DIAG), IID_TREE_SERVICE3)
-            if service == 0 || Com.call_in(slot(service, 4), service, base + O_CALLBACK) < 0 { put(base + O_STAY, 1) }
-            release(service)
-            put(base + O_LEAVING, 2)
+            return Win.def_window_proc(h, msg, w, l)
         }
-    }
-    if is_taskbar {
-        for k in 0..RECTS { untrack(base, get(base + O_RECTS + k * 32)) }
-        release_at(base + O_BRUSH)
-        release_at(base + O_TREE)
-        release_at(base + O_DIAG)
-    }
-    let _ = Win.kill_timer(get(entry + 8), 1)
-    let _ = Win.unsubclass(get(entry + 8), Fns.message().raw(), 1)
-    put(entry + 24, 1)
-    true
-}
-
-fn release_at(addr: u64) needs { std.Unsafe, Com } {
-    release(get(addr))
-    put(addr, 0)
-}
-
-/// Our own thread, for as long as the DLL is loaded: subscribes, waits for the app to end or to
-/// ask us to leave, and unloads.
-@c_fn("bt_live")
-fn live_thread(base: u64) -> u32 {
-    provide { std.Unsafe } { provide { Com, Win } {
-        // 0x00100000 is SYNCHRONIZE, 2 is EVENT_MODIFY_STATE.
-        let pid: u32 = 0
-        let _ = Win.window_pid(Win.find_window(base + O_APP_CLASS, 0), mut pid)
-        put(base + O_WAITS, Win.open_process(0x00100000, 0, pid))
-        put(base + O_WAITS + 8, Win.open_event(0x00100000, 0, base + O_LEAVE_NAME))
-        put(base + O_GONE, Win.open_event(2, 0, base + O_GONE_NAME))
-        // Anything but WAIT_TIMEOUT: there is no app, or it has changed its mind already.
-        if Win.wait_any(2, base + O_WAITS, 0, 0) != 0x102 { put(base + O_LEAVING, 1) }
-        // Subscribing from the UI thread can hang. XAML still makes the callbacks there, and this
-        // returns only once every UI thread has run a queued call, so `SetSite` is long over.
-        let service = cast(get(base + O_DIAG), IID_TREE_SERVICE3)
-        if service == 0 || Com.call_in(slot(service, 3), service, base + O_CALLBACK) < 0 { put(base + O_STAY, 1) }
-        release(service)
-        if get(base + O_LEAVING) == 0 { let _ = Win.wait_any(2, base + O_WAITS, 0, 0xFFFFFFFF) }
-        put(base + O_LEAVING, 1)
-        // Until every thread has left, and still has a moment later.
-        let quiet = false
-        loop {
-            let i = next_entry(base, 0)
-            if i == THREADS {
-                if quiet { break }
-                // Without any thread there is nobody to unsubscribe yet.
-                quiet = get(base + O_LEAVING) == 2
-                Win.sleep(if quiet { 100 } else { 500 })
-                continue
-            }
-            quiet = false
-            put(base + O_TICKET, get(base + O_TICKET) + 1)
-            if Win.send(get(base + O_THREADS + i * 32 + 8), MSG_LEAVE, i, get(base + O_TICKET)) != 1 { Win.sleep(500) }
-        }
-        release_at(base + O_DIAG)
-        for i in 0..THREADS {
-            let t = base + O_THREADS + i * 32
-            if is_live(t) { let _ = Win.send(get(t + 8), 0x0010, 0, 0) }
-        }
-        let _ = Win.set_event(get(base + O_GONE))
-        for i in 0..3 { let _ = Win.close_handle(get(base + O_WAITS + i * 8)) }
-        // Anything unexpected: stay loaded, idle. That is better than a crash in Explorer.
-        if get(base + O_STAY) != 0 || get(base + O_REFS) != 0 { return 1 }
-        let module = get(base + O_MODULE)
-        let _ = Win.heap_free(Win.heap(), 0, base)
-        // Two ordinary references, each given up once: XAML's own from loading us, which it never
-        // gives back (that is all there is to it "pinning" the DLL), and this thread's.
-        let _ = Win.free_library(module)
-        Win.free_library_and_exit(module, 0)
         0
     } }
 }
@@ -548,45 +436,28 @@ fn base_of(this: u64) -> u64 needs { std.Unsafe } {
     this - k * 8
 }
 
-fn count_ref(base: u64, up: bool) -> u32 needs { std.Unsafe, Win } {
-    Win.lock(base + O_LOCK)
-    let refs = if up { get(base + O_REFS) + 1 } else { get(base + O_REFS) - 1 }
-    put(base + O_REFS, refs)
-    Win.unlock(base + O_LOCK)
-    refs.to_u32()
-}
-
-fn query_block(base: u64, riid: u64, out: u64) -> i32 needs { std.Unsafe, Win } {
+fn query_block(base: u64, riid: u64, out: u64) -> i32 needs { std.Unsafe } {
     let iid = guid_at(riid)
     let at: u64 = if iid == IID_UNKNOWN || iid == IID_CLASS_FACTORY { base }
         else if iid == IID_OBJECT_WITH_SITE { base + O_SITE }
         else if iid == IID_CALLBACK || iid == IID_CALLBACK2 { base + O_CALLBACK }
         else { 0 }
     put(out, at)
-    if at == 0 { return E_NOINTERFACE }
-    let _ = count_ref(base, true)
-    S_OK
+    if at == 0 { E_NOINTERFACE } else { S_OK }
 }
 
 @c_fn("bt_query")
 fn com_query(this: u64, riid: u64, out: u64) -> i32 {
-    provide { std.Unsafe } { provide { Win } { query_block(base_of(this), riid, out) } }
+    provide { std.Unsafe } { query_block(base_of(this), riid, out) }
 }
 
-@c_fn("bt_add_ref")
-fn com_add_ref(this: u64) -> u32 {
-    provide { std.Unsafe } { provide { Win } { count_ref(base_of(this), true) } }
-}
-
-/// Only counts. [[live_thread]] frees the block.
-@c_fn("bt_release")
-fn com_release(this: u64) -> u32 {
-    provide { std.Unsafe } { provide { Win } { count_ref(base_of(this), false) } }
-}
+/// AddRef and Release: the block is never freed.
+@c_fn("bt_ref")
+fn com_ref(this: u64) -> u32 { 2 }
 
 @c_fn("bt_create")
 fn com_create(this: u64, outer: u64, riid: u64, out: u64) -> i32 {
-    provide { std.Unsafe } { provide { Win } { query_block(base_of(this), riid, out) } }
+    provide { std.Unsafe } { query_block(base_of(this), riid, out) }
 }
 
 @c_fn("bt_lock")
@@ -609,13 +480,31 @@ fn com_set_site(this: u64, site: u64) -> i32 {
         if get(base + O_DIAG) != 0 { return E_FAIL }
         let diag = cast(site, IID_DIAGNOSTICS)
         if diag == 0 { return E_NOINTERFACE }
+        // Nobody closes this handle, so the name lasts exactly as long as this Explorer process.
+        let once = Win.create_mutex(0, 0, base + O_ONCE_NAME)
+        if once == 0 || Win.last_error() == ERROR_ALREADY_EXISTS {
+            if once != 0 { let _ = Win.close_handle(once) }
+            release(diag)
+            return E_FAIL
+        }
         put(base + O_DIAG, diag)
-        // 4 is "from an address in it". This keeps the DLL loaded for the thread.
+        // 1 pins the DLL, 4 is "from an address in it". XAML never lets go of us today, but if it
+        // did, its next call would crash.
         let module: u64 = 0
-        let _ = Win.module_of(4, Fns.live().raw(), mut module)
-        put(base + O_MODULE, module)
-        let _ = Win.close_handle(Win.create_thread(0, 0, Fns.live().raw(), base, 0, 0))
+        let _ = Win.module_of(5, Fns.wndproc().raw(), mut module)
+        // Subscribing from the UI thread can hang, so another thread does it. XAML still makes
+        // the callbacks on the UI thread.
+        let _ = Win.close_handle(Win.create_thread(0, 0, Fns.advise().raw(), base, 0, 0))
         S_OK
+    } }
+}
+
+@c_fn("bt_advise")
+fn advise_thread(base: u64) -> u32 {
+    provide { std.Unsafe } { provide { Com } {
+        let service = cast(get(base + O_DIAG), IID_TREE_SERVICE3)
+        if service != 0 { let _ = Com.call_in(slot(service, 3), service, base + O_CALLBACK) }
+        0
     } }
 }
 
@@ -625,7 +514,6 @@ fn com_set_site(this: u64, site: u64) -> i32 {
 fn com_changed(this: u64, relation: u64, element: u64, removed: i32) -> i32 {
     provide { std.Unsafe } { provide { Com, Win, Fns } {
         let base = base_of(this)
-        let entry = enter(base)
         let handle = get(element)
         let type_name = get(element + 40)
         let name = get(element + 48)
@@ -639,7 +527,6 @@ fn com_changed(this: u64, relation: u64, element: u64, removed: i32) -> i32 {
         Win.free_bstr(get(element + 32))
         Win.free_bstr(type_name)
         Win.free_bstr(name)
-        exit(entry)
         S_OK
     } }
 }
@@ -659,7 +546,7 @@ pub fn dll_get_class_object(clsid: u64, riid: u64, out: u64) -> i32 {
             put(base + k * 8, table)
             put(table, Fns.query().raw())
             put(table + 8, Fns.add_ref().raw())
-            put(table + 16, Fns.release().raw())
+            put(table + 16, Fns.add_ref().raw())
         }
         put(base + O_VTABLES + 24, Fns.create().raw())
         put(base + O_VTABLES + 32, Fns.lock().raw())
@@ -667,15 +554,13 @@ pub fn dll_get_class_object(clsid: u64, riid: u64, out: u64) -> i32 {
         put(base + O_VTABLES + 72, Fns.get_site().raw())
         put(base + O_VTABLES + 104, Fns.changed().raw())
         put(base + O_VTABLES + 112, Fns.state().raw())
-        put_wide(base + O_TAP_NAME, "BloodTB.Tap")
+        put_wide(base + O_TAP_CLASS, "BloodTB.Tap")
         put_wide(base + O_APP_CLASS, "BloodTB.App")
-        put_wide(base + O_LEAVE_NAME, "BloodTB.Leave")
-        put_wide(base + O_GONE_NAME, "BloodTB.Gone")
-        put_wide(base + O_STATIC, "Static")
         put_wide(base + O_TRAY, "Shell_TrayWnd")
         put_wide(base + O_TRAY2, "Shell_SecondaryTrayWnd")
         put_wide(base + O_BRUSH_NAME, "Windows.UI.Xaml.Media.SolidColorBrush")
         put_wide(base + O_TREE_NAME, "Windows.UI.Xaml.Media.VisualTreeHelper")
+        put_wide(base + O_ONCE_NAME, "BloodTB.Once")
         query_block(base, riid, out)
     }
 }

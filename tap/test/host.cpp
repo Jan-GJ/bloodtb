@@ -1,11 +1,8 @@
-// A stand-in for Explorer: two "taskbars" with XAML in them, so that the DLL can be loaded and
-// unloaded over and over without touching the real one. test.ps1 builds and runs it.
-//   host.exe <prefix> <dll> <cycles>   loads and unloads the DLL that many times and checks each one
-//   host.exe <prefix> <dll> 0          only shows the taskbars, for a bloodtb.exe to attach to
+// A stand-in for Explorer: two "taskbars" with XAML in them, and a second XAML thread, so that
+// bloodtb.exe can attach over and over without touching the real one. app\test.ps1 runs it.
+//   host.exe <prefix>
 #include <windows.h>
-#include <psapi.h>
 #include <unknwn.h>
-#include <xamlom.h>
 #include <windows.ui.xaml.hosting.desktopwindowxamlsource.h>
 #undef GetCurrentTime
 #include <winrt/Windows.Foundation.Collections.h>
@@ -15,7 +12,6 @@
 #include <winrt/Windows.UI.Xaml.Shapes.h>
 #include <string>
 #include <vector>
-#include <cstdio>
 #pragma comment(lib, "windowsapp")
 #pragma comment(lib, "user32")
 
@@ -23,16 +19,15 @@ using namespace winrt::Windows::UI::Xaml;
 using namespace winrt::Windows::UI::Xaml::Controls;
 using Hosting::DesktopWindowXamlSource;
 
-// {7B1F0C52-3D6E-4E0B-9A57-2C8D1E64B0F1}
-static const CLSID kTap = {0x7B1F0C52, 0x3D6E, 0x4E0B, {0x9A, 0x57, 0x2C, 0x8D, 0x1E, 0x64, 0xB0, 0xF1}};
 static const UINT kState = WM_APP + 100;  // returns 1: all clear, 2: all original, 0: mixed
-static const UINT kModal = WM_APP + 101;  // runs a message loop inside the taskbar's own procedure
+static const UINT kReplace = WM_APP + 101; // takes the second thread's XAML away and makes it anew, as Task View does
 static const UINT kBusy = WM_APP + 102;   // wparam 1: change the tree all the time
 
-static std::wstring g_prefix, g_dll;
-static HWND g_tray, g_other;
+static std::wstring g_prefix;
+static HWND g_tray;
 struct Bar { DesktopWindowXamlSource source{nullptr}; Shapes::Rectangle fill{nullptr}, stroke{nullptr}; Grid root{nullptr}; };
 static std::vector<Bar> g_bars;
+static Bar g_second;
 static thread_local Grid t_root{nullptr};
 static thread_local unsigned t_tick;
 
@@ -78,12 +73,12 @@ static LRESULT State() {
 static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == kState) return State();
     if (m == kBusy) { if (w) SetTimer(h, 1, 10, nullptr); else KillTimer(h, 1); return 0; }
-    if (m == kModal) {
-        MSG msg;
-        for (ULONGLONG end = GetTickCount64() + w; GetTickCount64() < end;) {
-            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
-            Sleep(1);
-        }
+    if (m == kReplace) {
+        t_root = nullptr;
+        g_second.source.Content(nullptr);
+        g_second.source.Close();
+        g_second = Fill(h, false);
+        t_root = g_second.root;
         return 0;
     }
     if (m == WM_TIMER && t_root) {
@@ -116,79 +111,23 @@ static void Pump() {
 static DWORD WINAPI Other(void*) {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     HWND h = MakeWindow(g_prefix + L".Other", 100);
-    Bar b = Fill(h, false);
-    t_root = b.root;
-    g_other = h;
+    // Without this, XAML on this thread would end with its last source.
+    auto manager = Hosting::WindowsXamlManager::InitializeForCurrentThread();
+    g_second = Fill(h, false);
+    t_root = g_second.root;
     Pump();
     return 0;
 }
 
-struct Use { SIZE_T bytes; DWORD handles, user, gdi, fls; };
-static Use Usage() {
-    PROCESS_MEMORY_COUNTERS_EX c{};
-    GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&c, sizeof c);
-    Use u{c.PrivateUsage};
-    GetProcessHandleCount(GetCurrentProcess(), &u.handles);
-    u.user = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
-    u.gdi = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
-    u.fls = FlsAlloc(nullptr);  // the lowest free slot: it would grow if the DLL left one behind
-    FlsFree(u.fls);
-    return u;
-}
-
-template <class F> static int WaitFor(F f, int ms) {
-    ULONGLONG start = GetTickCount64();
-    while (!f()) { if (GetTickCount64() - start > (ULONGLONG)ms) return -1; Sleep(2); }
-    return (int)(GetTickCount64() - start);
-}
-
-static DWORD WINAPI Cycle(void* p) {
-    int cycles = (int)(INT_PTR)p, failed = 0, slowest = 0;
-    HANDLE leave = CreateEventW(nullptr, TRUE, FALSE, (g_prefix + L".Leave").c_str());
-    HANDLE left = CreateEventW(nullptr, TRUE, TRUE, (g_prefix + L".Gone").c_str());
-    HMODULE xaml = LoadLibraryExW(L"Windows.UI.Xaml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    auto init = (decltype(&InitializeXamlDiagnosticsEx))GetProcAddress(xaml, "InitializeXamlDiagnosticsEx");
-    auto gone = [&] { return WaitForSingleObject(left, 0) == 0 && !GetModuleHandleW(g_dll.c_str()); };
-    Use first{};
-    for (int i = 0; i < cycles; i++) {
-        bool busy = i % 2, modal = i % 5 == 4, early = i % 7 == 6;
-        for (HWND h : {g_tray, g_other}) SendMessageW(h, kBusy, busy, 0);
-        ResetEvent(leave);
-        ResetEvent(left);
-        HRESULT hr = init(L"VisualDiagConnection1", GetCurrentProcessId(), nullptr, g_dll.c_str(), kTap, nullptr);
-        // Every seventh time it is told to leave while it is still arriving.
-        int on = early ? 0 : WaitFor([] { return SendMessageW(g_tray, kState, 0, 0) == 1; }, 5000);
-        if (modal) { PostMessageW(g_tray, kModal, 700, 0); Sleep(20); }
-        SetEvent(leave);
-        int off = WaitFor([&] { return gone() && SendMessageW(g_tray, kState, 0, 0) == 2; }, 10000);
-        if (hr < 0 || on < 0 || off < 0) { failed++; printf("cycle %d: hr=%08lx on=%d off=%d\n", i, hr, on, off); fflush(stdout); if (failed > 3) break; }
-        if (off > slowest) slowest = off;
-        if (i == 20) first = Usage();
-    }
-    for (HWND h : {g_tray, g_other}) SendMessageW(h, kBusy, 0, 0);
-    Sleep(500);
-    Use last = Usage();
-    printf("cycles=%d failed=%d slowest unload=%dms, after cycle 20 -> end: private %zuK -> %zuK, handles %lu -> %lu, user %lu -> %lu, gdi %lu -> %lu, fls %lu -> %lu\n",
-        cycles, failed, slowest, first.bytes / 1024, last.bytes / 1024, first.handles, last.handles, first.user, last.user, first.gdi, last.gdi, first.fls, last.fls);
-    fflush(stdout);
-    ExitProcess(failed ? 1 : 0);
-}
-
 int wmain(int argc, wchar_t** argv) {
-    if (argc < 4) return 2;
+    if (argc < 2) return 2;
     g_prefix = argv[1];
-    g_dll = argv[2];
-    int cycles = _wtoi(argv[3]);
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     g_tray = MakeWindow(g_prefix + L".Tray", 0);
     g_bars.push_back(Fill(g_tray, true));
     g_bars.push_back(Fill(MakeWindow(g_prefix + L".Tray2", 50), true));
     t_root = g_bars[0].root;
     CloseHandle(CreateThread(nullptr, 0, Other, nullptr, 0, nullptr));
-    if (cycles) {
-        MakeWindow(g_prefix + L".App", 150);
-        CloseHandle(CreateThread(nullptr, 0, [](void* p) -> DWORD { while (!g_other) Sleep(10); Sleep(300); return Cycle(p); }, (void*)(INT_PTR)cycles, 0, nullptr));
-    }
     Pump();
     return 0;
 }

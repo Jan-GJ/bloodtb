@@ -1,4 +1,4 @@
-// Version information and manifest of both files. build.ps1 compiles this twice, with DLL defined for
+// Version information and manifest of both files, and the icon of bloodtb.exe. build.ps1 compiles this twice, with DLL defined for
 // bloodtb_tap.dll. Keep the version the same in all four places.
 #ifdef DLL
 #define TYPE 2
@@ -8,11 +8,12 @@
 #define TYPE 1
 #define NAME "bloodtb.exe"
 #define ABOUT "BloodTB: transparent taskbar"
+1 ICON "bloodtb.ico"
 #endif
 
 1 VERSIONINFO
-FILEVERSION 0,2,0,0
-PRODUCTVERSION 0,2,0,0
+FILEVERSION 0,3,0,0
+PRODUCTVERSION 0,3,0,0
 FILEOS 0x40004
 FILETYPE TYPE
 {
@@ -22,8 +23,8 @@ FILETYPE TYPE
         {
             VALUE "ProductName", "BloodTB"
             VALUE "FileDescription", ABOUT
-            VALUE "FileVersion", "0.2.0"
-            VALUE "ProductVersion", "0.2.0"
+            VALUE "FileVersion", "0.3.0"
+            VALUE "ProductVersion", "0.3.0"
             VALUE "CompanyName", "BloodTB open source project"
             VALUE "LegalCopyright", "Free software under GPL-3.0"
             VALUE "Comments", "https://github.com/Jan-GJ/bloodtb"

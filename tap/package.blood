@@ -6,14 +6,13 @@ Package {
     ffi: Ffi {
         symbols: [
             "@indirect", "DllGetClassObject", "bt_*",
-            "GetProcessHeap", "HeapAlloc", "HeapFree", "CreateThread", "CloseHandle", "OpenProcess",
-            "OpenEventW", "SetEvent", "WaitForMultipleObjects", "Sleep",
-            "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive", "GetCurrentThreadId",
-            "GetModuleHandleExW", "FreeLibrary", "FreeLibraryAndExitThread",
+            "GetProcessHeap", "HeapAlloc", "CreateThread", "CloseHandle", "OpenProcess",
+            "RegisterWaitForSingleObject", "UnregisterWait", "GetModuleHandleW", "GetModuleHandleExW",
+            "CreateMutexW", "GetLastError",
             "SysFreeString", "WindowsCreateString", "WindowsDeleteString", "WindowsGetStringRawBuffer",
             "RoActivateInstance", "RoGetActivationFactory",
-            "CreateWindowExW", "SendMessageW", "SendMessageTimeoutW",
-            "FindWindowW", "FindWindowExW", "GetWindowThreadProcessId", "SetTimer", "KillTimer",
+            "RegisterClassW", "CreateWindowExW", "DefWindowProcW", "SetWindowLongPtrW", "GetWindowLongPtrW",
+            "FindWindowW", "FindWindowExW", "GetWindowThreadProcessId", "PostMessageW", "SetTimer", "KillTimer",
             "InvalidateRect", "GetClientRect", "GetDCEx", "ReleaseDC", "FillRect", "GetStockObject",
             "SetWindowSubclass", "RemoveWindowSubclass", "DefSubclassProc",
         ]

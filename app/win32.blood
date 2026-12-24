@@ -9,25 +9,21 @@ pub const WM_RBUTTONUP: i64 = 0x0205
 pub const WM_APP: u32 = 0x8000
 
 pub const NIM_ADD: u32 = 0
-pub const NIM_MODIFY: u32 = 1
 pub const NIM_DELETE: u32 = 2
 pub const NIF_MESSAGE_ICON_TIP: u32 = 7
 
-pub const IDI_APPLICATION: u64 = 32512
+/// Our icon's number in `bloodtb.rc`.
+pub const APP_ICON: u64 = 1
+pub const IMAGE_ICON: u32 = 1
+pub const LR_SHARED: u32 = 0x8000
+pub const SM_CXSMICON: i32 = 49
+pub const SM_CYSMICON: i32 = 50
 pub const MB_ICONERROR: u32 = 0x10
 /// `TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD`: the chosen item is the return value.
 pub const TPM_FLAGS: u32 = 0x0182
 pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0800
 /// `LMEM_ZEROINIT`, whose `HLOCAL` is the address itself.
 pub const LPTR: u32 = 0x0040
-
-/// `SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE`
-pub const SC_MANAGER_CONNECT_ENUMERATE: u32 = 5
-pub const SC_EVENT_DATABASE_CHANGE: u32 = 0
-pub const SC_EVENT_STATUS_CHANGE: u32 = 2
-pub const SERVICE_QUERY_STATUS: u32 = 4
-pub const SERVICE_STOPPED: u32 = 1
-pub const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060
 
 @repr(C)
 pub struct WndClassEx {
@@ -82,17 +78,6 @@ pub struct NotifyIconData {
     balloon_icon: u64 = 0
 }
 
-@repr(C) @derive(Copy)
-pub struct ServiceStatus {
-    kind: u32 = 0
-    state: u32 = 0
-    accepted: u32 = 0
-    exit_code: u32 = 0
-    own_exit_code: u32 = 0
-    check_point: u32 = 0
-    wait_hint: u32 = 0
-}
-
 pub extern service Win {
     fn def_window_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "DefWindowProcW";
     fn register_class(wc: WndClassEx) -> u16 = "RegisterClassExW";
@@ -104,6 +89,7 @@ pub extern service Win {
     fn post_quit_message(code: i32) = "PostQuitMessage";
     fn register_window_message(@ptr name: [u16]) -> u32 = "RegisterWindowMessageW";
     fn find_window(@ptr class: [u16], title: u64) -> u64 = "FindWindowW";
+    fn find_window_ex(parent: i64, after: u64, @ptr class: [u16], title: u64) -> u64 = "FindWindowExW";
     fn window_pid(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId";
     fn get_window_long(hwnd: u64, index: i32) -> i64 = "GetWindowLongPtrW";
     fn set_window_long(hwnd: u64, index: i32, value: i64) -> i64 = "SetWindowLongPtrW";
@@ -111,7 +97,8 @@ pub extern service Win {
     fn tick_count() -> i64 = "GetTickCount64";
     fn kill_timer(hwnd: u64, id: u64) -> i32 = "KillTimer";
     fn message_box(hwnd: u64, @ptr text: [u16], @ptr title: [u16], flags: u32) -> i32 = "MessageBoxW";
-    fn load_icon(instance: u64, id: u64) -> u64 = "LoadIconW";
+    fn load_image(instance: u64, id: u64, kind: u32, w: i32, h: i32, flags: u32) -> u64 = "LoadImageW";
+    fn metric(index: i32) -> i32 = "GetSystemMetrics";
     fn notify_icon(op: u32, data: NotifyIconData) -> i32 = "Shell_NotifyIconW";
     fn create_popup_menu() -> u64 = "CreatePopupMenu";
     fn append_menu(menu: u64, flags: u32, id: u64, @ptr text: [u16]) -> i32 = "AppendMenuW";
@@ -125,17 +112,6 @@ pub extern service Win {
     fn proc_address(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
     fn local_alloc(flags: u32, bytes: std.ffi.CSize) -> std.ffi.MutPtr<u16> = "LocalAlloc";
     fn copy_wide(dst: std.ffi.MutPtr<u16>, @ptr src: [u16]) -> std.ffi.MutPtr<u16> = "lstrcpyW";
-    fn last_error() -> u32 = "GetLastError";
-    fn create_event(security: u64, manual: i32, set: i32, @ptr name: [u16]) -> u64 = "CreateEventW";
-    fn set_event(h: u64) -> i32 = "SetEvent";
-    fn reset_event(h: u64) -> i32 = "ResetEvent";
-    fn wait(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
-    fn open_sc_manager(machine: u64, database: u64, access: u32) -> u64 = "OpenSCManagerW";
-    fn open_service(manager: u64, @ptr name: [u16], access: u32) -> u64 = "OpenServiceW";
-    fn query_service(service: u64, mut status: ServiceStatus) -> i32 = "QueryServiceStatus";
-    fn close_service(service: u64) -> i32 = "CloseServiceHandle";
-    @c_symbol("bloodtb_service_changed")
-    fn service_changed() -> std.ffi.CFn<fn(u32, u64)>;
     @c_symbol("bloodtb_wndproc")
     fn wnd_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
 }
@@ -144,9 +120,6 @@ pub extern service Win {
 pub extern service Indirect {
     /// `InitializeXamlDiagnosticsEx(endPointName, pid, wszDllXamlDiagnostics, wszTAPDllName, tapClsid, wszInitializationData)`.
     @indirect priv fn init_xaml_diagnostics(fp: u64, @ptr endpoint: [u16], pid: u32, diagnostics: u64, @ptr tap: [u16], clsid: Guid, data: u64) -> i32;
-    /// SubscribeServiceChangeNotifications and its opposite. The SDK has no import library for them.
-    @indirect priv fn subscribe(fp: u64, handle: u64, event: u32, callback: std.ffi.CFn<fn(u32, u64)>, context: u64, mut watch: u64) -> u32;
-    @indirect priv fn unsubscribe(fp: u64, watch: u64);
 }
 
 /// `s` as a NUL-terminated `LPCWSTR` argument.
